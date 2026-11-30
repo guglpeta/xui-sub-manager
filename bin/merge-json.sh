@@ -30,6 +30,8 @@ if ! jq -e 'type=="array"' "$LOCAL" >/dev/null 2>&1; then
 fi
 
 PUBLIC_HOST=${PUBLIC_HOST:-example.com}
+SUB_PATH=$(printf '%s' "${SUB_PATH:-subscription}" | sed 's#^/*##; s#/*$##')
+[ -n "$SUB_PATH" ] || SUB_PATH="subscription"
 CURL=(curl -fsS --connect-timeout 5 --max-time 15 -H "Host: $PUBLIC_HOST" -H "X-Forwarded-Host: $PUBLIC_HOST")
 [ "$CURL_INSECURE" = 1 ] && CURL+=(-k)
 b64()   { printf '%s' "$1" | base64 -w0; }
@@ -109,7 +111,7 @@ while IFS='|' read -r SUBID NOTE CTITLE CANN CGROUPS _; do
   t=${CTITLE:-$TITLE}; a=${CANN:-$ANNOUNCE}
   info=$(clean "$(cat "$CACHE/$SUBID" 2>/dev/null)")
   {
-    echo "location = /subscription/$SUBID {"
+    echo "location = /$SUB_PATH/$SUBID {"
     echo "    alias $OUTDIR/$SUBID.json;"
     echo "    default_type application/json;"
     echo "    add_header Cache-Control \"no-store\" always;"
