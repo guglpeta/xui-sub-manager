@@ -13,6 +13,14 @@ XUI_PORT=$(printf '%s' "$XUI_PORT" | tr -d '[:space:]')
 read -rp "Порт для раздачи подписок [443]: " SUB_PORT
 SUB_PORT=${SUB_PORT:-443}
 
+read -rp "Путь для клиентских подписок [subscription]: " SUB_PATH
+SUB_PATH=$(printf '%s' "${SUB_PATH:-subscription}" | sed 's#^/*##; s#/*$##')
+[ -n "$SUB_PATH" ] || SUB_PATH="subscription"
+
+read -rp "Путь для подписок провайдеров [frozen]: " FROZEN_PATH
+FROZEN_PATH=$(printf '%s' "${FROZEN_PATH:-frozen}" | sed 's#^/*##; s#/*$##')
+[ -n "$FROZEN_PATH" ] || FROZEN_PATH="frozen"
+
 export DEBIAN_FRONTEND=noninteractive
 NEED_PKGS=()
 for pkg in jq python3 curl cron util-linux nginx certbot python3-certbot-nginx; do
@@ -35,13 +43,16 @@ XUI_URL=""
 [ -n "$XUI_PORT" ] && XUI_URL="http://127.0.0.1:$XUI_PORT/jsonjsonjson"
 
 if [ "$SUB_PORT" = "443" ]; then
-  FROZEN_BASE_URL="https://$DOMAIN/frozen"
+  FROZEN_BASE_URL="https://$DOMAIN/$FROZEN_PATH"
 else
-  FROZEN_BASE_URL="https://$DOMAIN:$SUB_PORT/frozen"
+  FROZEN_BASE_URL="https://$DOMAIN:$SUB_PORT/$FROZEN_PATH"
 fi
 
 cat > /etc/merge-sub/settings.conf <<EOF
 PUBLIC_HOST="$DOMAIN"
+SUB_PORT="$SUB_PORT"
+SUB_PATH="$SUB_PATH"
+FROZEN_PATH="$FROZEN_PATH"
 FROZEN_BASE="$FROZEN_BASE_URL"
 XUI="$XUI_URL"
 CURL_INSECURE=0
