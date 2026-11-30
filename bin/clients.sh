@@ -8,6 +8,11 @@ GRPFILE=$DIR/groups.json
 SETTINGS=$DIR/settings.conf
 MERGE=/usr/local/bin/merge-json.sh
 
+PUBLIC_HOST=""
+SUB_PORT="443"
+SUB_PATH="subscription"
+FROZEN_PATH="frozen"
+FROZEN_BASE=""
 XUI=""
 CURL_INSECURE=0
 TITLE=""; ANNOUNCE=""; INTERVAL=1; SUPPORT_URL=""; WEB_URL=""
@@ -15,7 +20,7 @@ mkdir -p "$DIR"; touch "$CLIENTS"
 [ -f "$SETTINGS" ] && . "$SETTINGS"
 
 save_settings() {
-  { for k in XUI CURL_INSECURE TITLE ANNOUNCE INTERVAL SUPPORT_URL WEB_URL; do
+  { for k in PUBLIC_HOST SUB_PORT SUB_PATH FROZEN_PATH FROZEN_BASE XUI CURL_INSECURE TITLE ANNOUNCE INTERVAL SUPPORT_URL WEB_URL; do
       printf '%s=%q\n' "$k" "${!k}"; done; } > "$SETTINGS"
 }
 [ -f "$SETTINGS" ] || save_settings
@@ -63,6 +68,10 @@ do_list() {
 
 show_settings() {
   echo "Общие: название «${TITLE:-—}», описание «${ANNOUNCE:-—}», обновление каждые ${INTERVAL} ч"
+  local port_part=""
+  [ -n "${SUB_PORT:-}" ] && [ "$SUB_PORT" != "443" ] && port_part=":$SUB_PORT"
+  echo "       путь подписок: /${SUB_PATH:-subscription}/<subId> (https://${PUBLIC_HOST:-example.com}${port_part}/${SUB_PATH:-subscription}/<subId>)"
+  echo "       путь провайдеров: /${FROZEN_PATH:-frozen}/<token>"
   echo "       3x-ui: ${XUI:-отключен (standalone)}"
   [ -n "$SUPPORT_URL" ] && echo "       поддержка: $SUPPORT_URL"
   [ -n "$WEB_URL" ]     && echo "       сайт: $WEB_URL"
@@ -131,7 +140,26 @@ edit_settings() {
   if [ -n "$v" ]; then [[ "$v" =~ ^[0-9]+$ ]] && [ "$v" -ge 1 ] && INTERVAL=$v || echo "  Нужно целое число ≥ 1, оставляю $INTERVAL"; fi
   read -rep "Ссылка поддержки (например https://t.me/...) [$SUPPORT_URL]: " v; [ "$v" = "-" ] && SUPPORT_URL="" || SUPPORT_URL=${v:-$SUPPORT_URL}
   read -rep "Ссылка на сайт [$WEB_URL]: " v;              [ "$v" = "-" ] && WEB_URL="" || WEB_URL=${v:-$WEB_URL}
-  save_settings; echo "Сохранено."
+  read -rep "Путь клиентских подписок [$SUB_PATH]: " v
+  if [ -n "$v" ]; then
+    v=$(printf '%s' "$v" | sed 's#^/*##; s#/*$##')
+    [[ "$v" =~ ^[A-Za-z0-9/_-]+$ ]] && SUB_PATH=$v || echo "  Недопустимый путь, оставляю $SUB_PATH"
+  fi
+  read -rep "Путь подписок провайдеров [$FROZEN_PATH]: " v
+  if [ -n "$v" ]; then
+    v=$(printf '%s' "$v" | sed 's#^/*##; s#/*$##')
+    if [[ "$v" =~ ^[A-Za-z0-9/_-]+$ ]]; then
+      FROZEN_PATH=$v
+      if [ -n "$PUBLIC_HOST" ]; then
+        [ "${SUB_PORT:-443}" = "443" ] && FROZEN_BASE="https://$PUBLIC_HOST/$FROZEN_PATH" || FROZEN_BASE="https://$PUBLIC_HOST:$SUB_PORT/$FROZEN_PATH"
+      fi
+    else
+      echo "  Недопустимый путь, оставляю $FROZEN_PATH"
+    fi
+  fi
+  save_settings
+  [ -x /usr/local/bin/freeze-sub.sh ] && /usr/local/bin/freeze-sub.sh --nginx >/dev/null 2>&1 || true
+  echo "Сохранено."
 }
 
 # ---------- запуск с аргументами ----------
