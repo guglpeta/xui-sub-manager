@@ -20,7 +20,9 @@ set -uo pipefail
 CONF=/etc/merge-sub/settings.conf
 [ -f "$CONF" ] && . "$CONF"
 PUBLIC_HOST=${PUBLIC_HOST:-example.com}
-FROZEN_BASE=${FROZEN_BASE:-https://$PUBLIC_HOST:PORT_SUB/frozen}   # публичный адрес
+FROZEN_PATH=$(printf '%s' "${FROZEN_PATH:-frozen}" | sed 's#^/*##; s#/*$##')
+[ -n "$FROZEN_PATH" ] || FROZEN_PATH="frozen"
+FROZEN_BASE=${FROZEN_BASE:-https://$PUBLIC_HOST:PORT_SUB/$FROZEN_PATH}   # публичный адрес
 DIR=${FROZEN_DIR:-/var/www/frozen}                              # что отдаёт nginx
 ETC=${FROZEN_ETC:-/etc/merge-sub}
 LIST=${FROZEN_LIST:-$ETC/frozen.txt}   # токен|название|источник|дата|серверов|описание|hwid|режим (TAB)
@@ -40,8 +42,8 @@ FETCH_TIMEOUT=${FROZEN_TIMEOUT:-15}    # общий таймаут закачк�
 # категории geosite не влезают в лимит памяти туннеля (50 МБ), поэтому по умолчанию — без них.
 COMPACT=${FROZEN_COMPACT:-1}                       # 0 — оставлять списки как есть
 COMPACT_MIN=${FROZEN_COMPACT_MIN:-50}              # с какого числа доменов в правиле убирать
-COMPACT_DIRECT=${FROZEN_COMPACT_DIRECT:-}          # чем заменить список «напрямую» (пусто — ничем)
-COMPACT_BLOCK=${FROZEN_COMPACT_BLOCK:-}            # чем заменить список «блокировать» (пусто — ничем)
+COMPACT_DIRECT=${COMPACT_DIRECT:-}          # чем заменить список «напрямую» (пусто — ничем)
+COMPACT_BLOCK=${COMPACT_BLOCK:-}            # чем заменить список «блокировать» (пусто — ничем)
 FREEZE_DAYS=${FROZEN_FREEZE_DAYS:-1}   # «обновляется до конца подписки»: за сколько дней до конца заморозить
 UA=${FROZEN_UA:-Happ/3.8.1}
 # Заголовки устройства, которые шлёт Happ (для провайдеров с лимитом устройств по HWID)
@@ -158,7 +160,7 @@ gen_nginx() {
     echo "# Подписки провайдеров — файл создаёт freeze-sub.sh, руками не править"
     while IFS=$'\037' read -r tok name url date n desc hw mode; do
       [ -n "$tok" ] || continue
-      echo "location = /frozen/$tok {"
+      echo "location = /$FROZEN_PATH/$tok {"
       echo "    root $root;"
       echo "    try_files /$sub/$tok.txt /$sub/$tok.json =404;"
       echo "    access_log off;"
@@ -322,6 +324,10 @@ if [ "${1:-}" = --refresh ]; then
     [ "${mode:-}" = live ] && refresh_live "$tok" force
   done < <(rows)
   exit 0
+fi
+if [ "${1:-}" = --nginx ]; then
+  gen_nginx
+  exit $?
 fi
 
 # ===================== меню =====================
