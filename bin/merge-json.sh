@@ -6,14 +6,12 @@ set -uo pipefail
 DIR=/etc/merge-sub
 LOCAL=$DIR/local.json
 CLIENTS=$DIR/clients.txt          # строки: subId|приписка|название|описание|группы
-GRPFILE=$DIR/groups.json           # группы серверов (groups.sh)
+GRPFILE=$DIR/groups.json          # группы серверов (groups.sh)
 SETTINGS=$DIR/settings.conf
 CACHE=$DIR/userinfo               # последний известный трафик/срок клиента
 OUTDIR=/var/www/subjson
 NGX=/etc/nginx/merge-sub/clients.conf
 
-# Значения по умолчанию (переопределяются в settings.conf)
-# Оставьте XUI="" если 3x-ui не используется
 XUI=""
 CURL_INSECURE=0
 TITLE=""; ANNOUNCE=""; INTERVAL=1; SUPPORT_URL=""; WEB_URL=""
@@ -22,7 +20,7 @@ TITLE=""; ANNOUNCE=""; INTERVAL=1; SUPPORT_URL=""; WEB_URL=""
 mkdir -p "$OUTDIR" "$CACHE" "$(dirname "$NGX")"
 [ -f "$CLIENTS" ] || touch "$CLIENTS"
 [ -f "$LOCAL" ]   || echo '[]' > "$LOCAL"
-[ -f "$GRPFILE" ]  || echo '{}' > "$GRPFILE"
+[ -f "$GRPFILE" ] || echo '{}' > "$GRPFILE"
 
 if ! jq -e 'type=="array"' "$LOCAL" >/dev/null 2>&1; then
   echo "Ошибка: $LOCAL — не JSON-массив, ничего не обновляю" >&2
@@ -32,6 +30,8 @@ fi
 PUBLIC_HOST=${PUBLIC_HOST:-example.com}
 SUB_PATH=$(printf '%s' "${SUB_PATH:-subscription}" | sed 's#^/*##; s#/*$##')
 [ -n "$SUB_PATH" ] || SUB_PATH="subscription"
+XUI=${XUI%/}
+
 CURL=(curl -fsS --connect-timeout 5 --max-time 15 -H "Host: $PUBLIC_HOST" -H "X-Forwarded-Host: $PUBLIC_HOST")
 [ "$CURL_INSECURE" = 1 ] && CURL+=(-k)
 b64()   { printf '%s' "$1" | base64 -w0; }
@@ -58,7 +58,7 @@ while IFS='|' read -r SUBID NOTE CTITLE CANN CGROUPS _; do
 
   if [ -n "${XUI:-}" ]; then
     if "${CURL[@]}" -D "$TMP/hdr" -o "$TMP/raw" "$XUI/$SUBID" 2>/dev/null \
-       && jq 'if type=="array" then . else [.] end' "$TMP/raw" > "$TMP/remote" 2>/dev/null; then
+       && jq -e 'if type=="array" then . elif type=="object" then [.] else error("bad json") end' "$TMP/raw" > "$TMP/remote" 2>/dev/null; then
       xui_ok=1
     else
       echo "  ! $SUBID: 3x-ui не отдал подписку, оставляю как было" >&2
@@ -75,7 +75,7 @@ while IFS='|' read -r SUBID NOTE CTITLE CANN CGROUPS _; do
       | if ($want | length) == 0 then $L[0] + $R[0]
         else
           ($want | map($G[0][.]) | map(select(. != null))) as $gs
-          | ($gs | map(.proxies) | add // []) as $names
+          | ($gs | map(.proxies // []) | add // []) as $names
           | [ $L[0][] | select(.remarks as $r | $names | index($r)) ]
             + (if ($gs | any(.xui)) then $R[0] else [] end)
         end' > "$TMP/merged"
@@ -86,9 +86,8 @@ while IFS='|' read -r SUBID NOTE CTITLE CANN CGROUPS _; do
       jq -e --arg g "$g" 'has($g)' "$GRPFILE" >/dev/null || echo "  ! $SUBID: группы «$g» нет в groups.json" >&2
     done
 
-    # freeze-sub: подписки провайдеров клиента
     if [ -x /usr/local/bin/freeze-sub.sh ] && [ -s /etc/merge-sub/client-subs.txt ]; then
-      xsubs=$(awk -F"|" -v s="$SUBID" '$1==s{print $2}' /etc/merge-sub/client-subs.txt)
+      xsubs=$(awk -F'|' -v s="$SUBID" '$1==s{print $2}' /etc/merge-sub/client-subs.txt)
       if [ -n "$xsubs" ] && /usr/local/bin/freeze-sub.sh --json "$xsubs" > "$TMP/xsubs" \
          && jq -e 'type=="array"' "$TMP/xsubs" >/dev/null 2>&1; then
         jq -s 'add' "$TMP/merged" "$TMP/xsubs" > "$TMP/merged2" && mv "$TMP/merged2" "$TMP/merged"
@@ -97,11 +96,11 @@ while IFS='|' read -r SUBID NOTE CTITLE CANN CGROUPS _; do
 
     [ "$(jq length "$TMP/merged")" -gt 0 ] || echo "  ! $SUBID: в подписке нет ни одного сервера — файл пустой" >&2
 
-    # order-sub: порядок серверов клиента
     [ -x /usr/local/bin/order-sub.sh ] && /usr/local/bin/order-sub.sh --apply "$SUBID" "$TMP/merged" || true
     install -m 644 "$TMP/merged" "$OUTDIR/$SUBID.json"
     if [ -s "$TMP/hdr" ]; then
-      grep -i '^subscription-userinfo:' "$TMP/hdr" | cut -d: -f2- | tr -d '\r' | sed 's/^ *//' > "$CACHE/$SUBID" || true
+      ui=$(grep -i '^subscription-userinfo:' "$TMP/hdr" | tail -n1 | cut -d: -f2- | tr -d '\r' | sed 's/^ *//' || true)
+      [ -n "$ui" ] && printf '%s\n' "$ui" > "$CACHE/$SUBID"
     fi
     ok=$((ok+1))
   fi
@@ -109,7 +108,7 @@ while IFS='|' read -r SUBID NOTE CTITLE CANN CGROUPS _; do
   [ -f "$OUTDIR/$SUBID.json" ] || continue
 
   t=${CTITLE:-$TITLE}; a=${CANN:-$ANNOUNCE}
-  info=$(clean "$(cat "$CACHE/$SUBID" 2>/dev/null)")
+  info=$(clean "$(cat "$CACHE/$SUBID" 2>/dev/null || true)")
   {
     echo "location = /$SUB_PATH/$SUBID {"
     echo "    alias $OUTDIR/$SUBID.json;"
