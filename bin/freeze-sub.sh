@@ -1,58 +1,51 @@
 #!/usr/bin/env bash
 # Подписки провайдеров: скачивает чужую подписку и отдаёт копию со своего домена.
-#   «заморожена» — содержимое не меняется, пока не нажмёшь «Перекачать»;
-#   «обновляется» — скрипт сам подтягивает свежую версию (по cron и при сборке подписок клиентов);
-#   «обновляется до конца подписки» — то же, но за FREEZE_DAYS дн. до конца срока сама замораживается
-#     (срок берётся из заголовка subscription-userinfo провайдера или задаётся датой).
-# Серверы можно переименовать и отключить — правила применяются при каждой перекачке.
-# Подписки можно добавить клиентам: их серверы попадут в склеенную JSON-подписку клиента.
-# Название и описание отдаются заголовками nginx (profile-title / announce).
-#
 #   freeze-sub.sh              — меню
 #   freeze-sub.sh --refresh    — перекачать все «обновляемые» (для cron)
 #   freeze-sub.sh --clients    — сразу к подпискам клиентов
-# Порядок серверов подписки (пункт 7) хранится по их именам у провайдера; новые серверы встают в конец.
 #   freeze-sub.sh --json T1,T2 — JSON-конфиги Xray этих подписок (вызывает merge-json.sh)
-# Если провайдер не пускает IP сервера (например, только российские адреса) — у подписки можно
-# задать прокси для скачивания (пункт 3 меню) или общий FROZEN_PROXY в settings.conf.
+#   freeze-sub.sh --nginx      — пересобрать nginx-конфиг frozen.conf
 set -uo pipefail
 
 CONF=/etc/merge-sub/settings.conf
 [ -f "$CONF" ] && . "$CONF"
 PUBLIC_HOST=${PUBLIC_HOST:-example.com}
+SUB_PORT=${SUB_PORT:-443}
 FROZEN_PATH=$(printf '%s' "${FROZEN_PATH:-frozen}" | sed 's#^/*##; s#/*$##')
 [ -n "$FROZEN_PATH" ] || FROZEN_PATH="frozen"
-FROZEN_BASE=${FROZEN_BASE:-https://$PUBLIC_HOST:PORT_SUB/$FROZEN_PATH}   # публичный адрес
-DIR=${FROZEN_DIR:-/var/www/frozen}                              # что отдаёт nginx
+if [ -z "${FROZEN_BASE:-}" ]; then
+  if [ "$SUB_PORT" = "443" ]; then
+    FROZEN_BASE="https://$PUBLIC_HOST/$FROZEN_PATH"
+  else
+    FROZEN_BASE="https://$PUBLIC_HOST:$SUB_PORT/$FROZEN_PATH"
+  fi
+fi
+
+DIR=${FROZEN_DIR:-/var/www/frozen}
 ETC=${FROZEN_ETC:-/etc/merge-sub}
-LIST=${FROZEN_LIST:-$ETC/frozen.txt}   # токен|название|источник|дата|серверов|описание|hwid|режим (TAB)
-RAWDIR=$ETC/subs-raw                   # исходные копии подписок (до правил)
-RULESDIR=$ETC/subs-rules               # переименования и отключённые серверы
-CSUBS=$ETC/client-subs.txt             # subId|токен,токен
-CLIENTS=$ETC/clients.txt               # из clients.sh: subId|приписка|...
+LIST=${FROZEN_LIST:-$ETC/frozen.txt}
+RAWDIR=$ETC/subs-raw
+RULESDIR=$ETC/subs-rules
+CSUBS=$ETC/client-subs.txt
+CLIENTS=$ETC/clients.txt
 NGX=${FROZEN_NGX:-/etc/nginx/merge-sub/frozen.conf}
 PY=${FROZEN_PY:-/usr/local/bin/sublinks.py}
 MERGE=${FROZEN_MERGE:-/usr/local/bin/merge-json.sh}
-LIVE_TTL=${FROZEN_LIVE_TTL:-600}       # «обновляемые» не чаще раза в 10 минут
-FAIL_TTL=${FROZEN_FAIL_TTL:-$LIVE_TTL} # после неудачной закачки не пробовать снова столько секунд
-FETCH_TIMEOUT=${FROZEN_TIMEOUT:-15}    # общий таймаут закачки у провайдера, сек
-# Длинные списки доменов в правилах маршрутизации провайдера (по 1000+ доменов в каждом сервере)
-# убираются — подписка становится в разы меньше. Целые зоны (domain:ru, su, рф) остаются.
-# Вместо списка можно подставить geosite (напр. geosite:category-ru), но на iPhone большие
-# категории geosite не влезают в лимит памяти туннеля (50 МБ), поэтому по умолчанию — без них.
-COMPACT=${FROZEN_COMPACT:-1}                       # 0 — оставлять списки как есть
-COMPACT_MIN=${FROZEN_COMPACT_MIN:-50}              # с какого числа доменов в правиле убирать
-COMPACT_DIRECT=${COMPACT_DIRECT:-}          # чем заменить список «напрямую» (пусто — ничем)
-COMPACT_BLOCK=${COMPACT_BLOCK:-}            # чем заменить список «блокировать» (пусто — ничем)
-FREEZE_DAYS=${FROZEN_FREEZE_DAYS:-1}   # «обновляется до конца подписки»: за сколько дней до конца заморозить
+LIVE_TTL=${FROZEN_LIVE_TTL:-600}
+FAIL_TTL=${FROZEN_FAIL_TTL:-$LIVE_TTL}
+FETCH_TIMEOUT=${FROZEN_TIMEOUT:-15}
+COMPACT=${FROZEN_COMPACT:-1}
+COMPACT_MIN=${FROZEN_COMPACT_MIN:-50}
+COMPACT_DIRECT=${COMPACT_DIRECT:-}
+COMPACT_BLOCK=${COMPACT_BLOCK:-}
+FREEZE_DAYS=${FROZEN_FREEZE_DAYS:-1}
 UA=${FROZEN_UA:-Happ/3.8.1}
-# Заголовки устройства, которые шлёт Happ (для провайдеров с лимитом устройств по HWID)
 DEV_OS=${FROZEN_DEV_OS:-Android}
 DEV_VER=${FROZEN_DEV_VER:-14}
 DEV_MODEL=${FROZEN_DEV_MODEL:-Pixel 8}
 
 mkdir -p "$DIR" "$ETC" "$RAWDIR" "$RULESDIR"
-ORDTMP=$(mktemp -d); trap 'rm -rf "$ORDTMP"' EXIT   # исходные копии, переставленные по сохранённому порядку
+ORDTMP=$(mktemp -d); trap 'rm -rf "$ORDTMP"' EXIT
 [ -f "$LIST" ]  || touch "$LIST"
 [ -f "$CSUBS" ] || touch "$CSUBS"
 command -v python3 >/dev/null || { echo "Нужен python3: apt install -y python3" >&2; exit 1; }
@@ -62,57 +55,68 @@ b64()   { printf '%s' "$1" | base64 -w0; }
 py()    { python3 -I "$PY" "$@"; }
 rules() { local f="$RULESDIR/$1.json"; [ -f "$f" ] || echo '{"rename":{},"skip":[]}' > "$f"; echo "$f"; }
 raw()   { if [ -f "$RAWDIR/$1.json" ]; then echo "$RAWDIR/$1.json"; else echo "$RAWDIR/$1.txt"; fi; }
-# JSON-конфиги Xray: убрать длинные списки доменов (правила с другими outbound не трогаем)
+
+with_lock() {
+  exec 8>/run/freeze-sub.lock
+  flock -w 90 8 || { echo "freeze-sub.sh занят другим процессом (>90 с)" >&2; return 1; }
+}
+
 compact() {
   [ "$COMPACT" = 1 ] || return 0
   jq --argjson min "$COMPACT_MIN" --arg direct "$COMPACT_DIRECT" --arg block "$COMPACT_BLOCK" '
-    def short: test("^(geosite|ext|regexp):") or test("^(domain:)?[^.:]+$");  # категории и целые зоны (ru, su, рф)
+    def short: test("^(geosite|ext|regexp):") or test("^(domain:)?[^.:]+$");
     map(if (.routing.rules? | type) == "array" then
       .routing.rules |= map(
         if ((.domain? // []) | length) >= $min and (.outboundTag == "direct" or .outboundTag == "block") then
           .domain = ([.domain[] | select(short)] + ([if .outboundTag == "block" then $block else $direct end]
                      | map(select(length > 0))) | unique)
-          # не осталось доменов — правило убрать целиком (без них оно сработало бы на весь трафик)
           | if (.domain | length) > 0 then . else empty end
         else . end)
     else . end)' "$1" > "$1.c" && mv "$1.c" "$1" || rm -f "$1.c"
   return 0
 }
-# порядок серверов: KEYS (как в py list, по порядку исходной копии) + ORDER (сохранённый) -> индексы.
-# Сначала серверы из ORDER (повторы имён — по очереди), потом новые — как в исходной копии.
+
 JQ_PERM='reduce $ord[] as $k ({out: [], used: {}};
     . as $s | (first(range(0; $keys | length) | select($keys[.] == $k and ($s.used[tostring] | not))) // null) as $i
     | if $i == null then . else .out += [$i] | .used[$i | tostring] = true end)
   | . as $s | .out + [range(0; $keys | length) | select($s.used[tostring] | not)]'
 list_keys() { py list "$1" "$2" | awk -F'\037' '{print $2}' | jq -R . | jq -sc .; }
-# исходная копия с учётом сохранённого порядка (поле order в файле правил) -> путь к файлу
+
 src() {
   local tok=$1 r rf ord keys perm n out ext
   r=$(raw "$tok"); rf=$(rules "$tok"); ext=${r##*.}
   ord=$(jq -c '.order // []' "$rf" 2>/dev/null)
   if [ ! -f "$r" ] || [ "${ord:-[]}" = "[]" ]; then echo "$r"; return 0; fi
   keys=$(list_keys "$r" "$rf")
-  if [ "$ext" = json ]; then n=$(jq length "$r"); else n=$(grep -c . "$r"); fi
+  if [ "$ext" = json ]; then
+    n=$(jq length "$r")
+  else
+    n=$(grep -cE '^[^#]*://' "$r" || true)
+  fi
   if [ "$(jq length <<< "$keys")" != "$n" ]; then
     echo "  ! порядок серверов не применён: список серверов не совпал с копией подписки" >&2
     echo "$r"; return 0
   fi
   perm=$(jq -nc --argjson keys "$keys" --argjson ord "$ord" "$JQ_PERM")
   out="$ORDTMP/$tok.$ext"
-  if [ "$ext" = json ]; then jq --argjson p "$perm" '[ $p[] as $i | .[$i] ]' "$r" > "$out"
-  else jq -r '.[]' <<< "$perm" | awk 'NR==FNR{l[FNR]=$0; next} {print l[$1+1]}' "$r" - > "$out"; fi
+  if [ "$ext" = json ]; then
+    jq --argjson p "$perm" '[ $p[] as $i | .[$i] ]' "$r" > "$out"
+  else
+    jq -r '.[]' <<< "$perm" | awk 'NR==FNR{if($0 ~ /^[^#]*:\/\//){k++; l[k]=$0} next} {print l[$1+1]}' "$r" - > "$out"
+  fi
   echo "$out"
 }
-rows()  { tr '\t' '\037' < "$LIST"; }    # \037: пустые поля не склеиваются при read
+
+rows()   { tr '\t' '\037' < "$LIST"; }
 row_of() { awk -F'\t' -v t="$1" '$1==t' "$LIST" | tr '\t' '\037'; }
-# доп. данные подписки хранятся в её файле правил: until (auto|ГГГГ-ММ-ДД), expire (unix), frozen_at
-meta()     { jq -r --arg k "$2" '.[$k] // empty | tostring' "$(rules "$1")"; }
+meta()   { jq -r --arg k "$2" '.[$k] // empty | tostring' "$(rules "$1")"; }
 set_meta() {
-  local f; f=$(rules "$1")
-  if [ -n "${3:-}" ]; then jq --arg k "$2" --arg v "$3" '.[$k]=$v' "$f"; else jq --arg k "$2" 'del(.[$k])' "$f"; fi > "$f.tmp" \
-    && mv "$f.tmp" "$f"
+  local f tmp; f=$(rules "$1"); tmp=$(mktemp)
+  if [ -n "${3:-}" ]; then jq --arg k "$2" --arg v "$3" '.[$k]=$v' "$f" > "$tmp"
+  else jq --arg k "$2" 'del(.[$k])' "$f" > "$tmp"; fi
+  mv "$tmp" "$f"
 }
-# конец подписки (unix) или пусто
+
 end_ts() {
   local u e; u=$(meta "$1" until)
   case "$u" in
@@ -123,7 +127,7 @@ end_ts() {
   return 0
 }
 dmy() { date -d "@$1" +%d.%m.%Y; }
-mode_text() { # режим until [токен]
+mode_text() {
   local e=""
   if [ "${1:-}" != live ]; then echo "заморожена"; return; fi
   [ -n "${2:-}" ] || { echo "обновляется"; return; }
@@ -132,7 +136,6 @@ mode_text() { # режим until [токен]
   else echo "обновляется до конца подписки (срок пока не известен)"; fi
 }
 
-# пора замораживать? Если да — переводит в «заморожена» и возвращает 0
 check_freeze() {
   local tok=$1 r name url date n desc hw mode end
   r=$(row_of "$tok"); [ -n "$r" ] || return 1
@@ -146,7 +149,6 @@ check_freeze() {
   return 0
 }
 
-# --- nginx: пересобрать frozen.conf (по location на каждую подписку, с заголовками) ---
 gen_nginx() {
   local tmp old tok name url date n desc hw mode root sub
   [ "${FROZEN_NO_NGINX:-0}" != 1 ] && ! grep -Rqs 'merge-sub/' /etc/nginx/sites-enabled/ /etc/nginx/conf.d/ /etc/nginx/nginx.conf 2>/dev/null && {
@@ -183,7 +185,6 @@ gen_nginx() {
   fi
 }
 
-# --- собрать отдаваемую копию из исходной + правил: $1 токен $2 название -> BUILT (серверов) ---
 build() {
   local tok=$1 name=$2 r t ext
   r=$(raw "$tok"); [ -f "$r" ] || { BUILT=0; return 1; }
@@ -199,7 +200,6 @@ build() {
   rm -f "$t"
 }
 
-# --- скачать: $1 источник $2 токен $3 название $4 hwid -> исходная копия + build; FETCHED/BUILT ---
 fetch() {
   local url=$1 tok=$2 name=$3 hw=${4:-} t n b code
   local args=(-sSL --connect-timeout 5 --max-time "$FETCH_TIMEOUT" -A "$UA") px
@@ -210,9 +210,9 @@ fetch() {
   code=$(curl "${args[@]}" -D "$t/hdr" -o "$t/raw" -w '%{http_code}' "$url") || code=000
   if [ "$code" != 200 ]; then
     echo "Не удалось скачать «$name» (ответ $code)."
-    if grep -qi '^x-hwid-not-supported: *true' "$t/hdr"; then
+    if grep -qi '^x-hwid-not-supported: *true' "$t/hdr" 2>/dev/null; then
       echo "  Провайдер требует HWID — задай его: «3) Название, описание, HWID, режим»."
-    elif grep -qi '^x-hwid-max-devices-reached: *true' "$t/hdr"; then
+    elif grep -qi '^x-hwid-max-devices-reached: *true' "$t/hdr" 2>/dev/null; then
       echo "  Достигнут лимит устройств. Удали лишнее устройство у провайдера (в его боте/кабинете)"
       echo "  или вставь HWID уже привязанного устройства (например, телефона)."
     elif [ "$code" = 000 ]; then
@@ -220,10 +220,10 @@ fetch() {
     fi
     rm -rf "$t"; return 1
   fi
-  # срок подписки у провайдера (subscription-userinfo: ...; expire=UNIX)
-  b=$(grep -i '^subscription-userinfo:' "$t/hdr" | grep -oi 'expire=[0-9]*' | tail -1 | cut -d= -f2)
+
+  b=$(grep -i '^subscription-userinfo:' "$t/hdr" | grep -oi 'expire=[0-9]*' | tail -1 | cut -d= -f2 || true)
   [ -n "$b" ] && set_meta "$tok" expire "$b"
-  sed -i '1s/^\xEF\xBB\xBF//' "$t/raw"   # BOM
+  sed -i '1s/^\xEF\xBB\xBF//' "$t/raw"
 
   if jq -e 'type=="array" or type=="object"' "$t/raw" >/dev/null 2>&1; then
     jq 'if type=="array" then . else [.] end' "$t/raw" > "$t/out"
@@ -231,14 +231,14 @@ fetch() {
     [ "$n" -gt 0 ] || { echo "Подписка «$name» пустая."; rm -rf "$t"; return 1; }
     install -m 600 "$t/out" "$RAWDIR/$tok.json"; rm -f "$RAWDIR/$tok.txt"
   else
-    if grep -qE '^[a-z0-9]+://' "$t/raw"; then
+    if grep -qiE '^[a-z0-9+.-]+://' "$t/raw"; then
       cp "$t/raw" "$t/links"
     else
-      b=$(tr -d ' \r\n\t' < "$t/raw" | tr '_-' '/+')
+      b=$(tr -d ' \r\n\t=' < "$t/raw" | tr '_-' '/+')
       while [ $(( ${#b} % 4 )) -ne 0 ]; do b+="="; done
       printf '%s' "$b" | base64 -d > "$t/links" 2>/dev/null || true
     fi
-    grep -E '^[a-z0-9]+://' "$t/links" | tr -d '\r' > "$t/only" || true
+    grep -iE '^[a-z0-9+.-]+://' "$t/links" | tr -d '\r' > "$t/only" || true
     n=$(wc -l < "$t/only")
     if [ "$n" -eq 0 ]; then
       echo "В ответе «$name» нет ни ссылок, ни JSON. Начало ответа:"; head -c 200 "$t/raw"; echo
@@ -251,37 +251,35 @@ fetch() {
   build "$tok" "$name"
 }
 
-# запись в списке: заменить строку с токеном на месте (или добавить в конец)
 save_row() { # tok name url date count desc hwid mode
-  local tmp row; tmp=$(mktemp)
+  local tmp row; tmp=$(mktemp "$(dirname "$LIST")/.frozen.XXXXXX")
   row=$(printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8")
   awk -F'\t' -v t="$1" -v r="$row" '$1==t{print r; f=1; next} {print} END{if(!f) print r}' "$LIST" > "$tmp"
-  cat "$tmp" > "$LIST"; rm -f "$tmp"
+  mv "$tmp" "$LIST"
 }
 
-# у скольких клиентов подписка / есть ли вообще
 users_of() { awk -F'|' -v t="$1" '{n=split($2,a,","); for(i=1;i<=n;i++) if(a[i]==t) print $1}' "$CSUBS"; }
 
-# пересобрать подписки клиентов, если подписку кто-то использует
 apply_clients() {
   [ -n "$(users_of "$1")" ] || return 0
   [ -x "$MERGE" ] || return 0
   echo "Обновляю подписки клиентов…"; "$MERGE" || true
 }
 
-# старые записи без исходной копии: берём её из отдаваемого файла
 migrate() {
   local tok
   while IFS=$'\037' read -r tok _; do
     [ -n "$tok" ] || continue
     [ -f "$RAWDIR/$tok.txt" ] || [ -f "$RAWDIR/$tok.json" ] && continue
-    if [ -f "$DIR/$tok.json" ]; then install -m 600 "$DIR/$tok.json" "$RAWDIR/$tok.json"
-    elif [ -f "$DIR/$tok.txt" ]; then grep -E '^[a-z0-9]+://' "$DIR/$tok.txt" > "$RAWDIR/$tok.txt"; chmod 600 "$RAWDIR/$tok.txt"
+    if [ -f "$DIR/$tok.json" ]; then
+      install -m 600 "$DIR/$tok.json" "$RAWDIR/$tok.json"
+    elif [ -f "$DIR/$tok.txt" ]; then
+      grep -iE '^[a-z0-9+.-]+://' "$DIR/$tok.txt" > "$RAWDIR/$tok.txt" || true
+      chmod 600 "$RAWDIR/$tok.txt"
     fi
   done < <(rows)
 }
 
-# «обновляемая» подписка: перекачать, если устарела ($1 токен, $2 = force)
 refresh_live() {
   local tok=$1 force=${2:-} r name url date n desc hw mode age
   r=$(row_of "$tok"); [ -n "$r" ] || return 1
@@ -291,7 +289,6 @@ refresh_live() {
   if [ -z "$force" ]; then
     age=$(( $(date +%s) - $(stat -c %Y "$(raw "$tok")" 2>/dev/null || echo 0) ))
     [ "$age" -lt "$LIVE_TTL" ] && return 0
-    # провайдер недавно не ответил — отдаём старую копию, не ждём таймаут на каждом клиенте
     age=$(( $(date +%s) - $(stat -c %Y "$RAWDIR/$tok.fail" 2>/dev/null || echo 0) ))
     [ "$age" -lt "$FAIL_TTL" ] && return 0
   fi
@@ -307,24 +304,33 @@ refresh_live() {
 
 # ===================== режимы без меню =====================
 if [ "${1:-}" = --json ]; then
+  with_lock || exit 1
   migrate
-  out=$(mktemp); echo '[]' > "$out"
-  for tok in ${2//,/ }; do
+  toks=${2:-}
+  out="$ORDTMP/json_out.json"; echo '[]' > "$out"
+  for tok in ${toks//,/ }; do
+    [ -n "$tok" ] || continue
     [ -n "$(row_of "$tok")" ] || { echo "  ! подписки $tok нет" >&2; continue; }
     refresh_live "$tok"
     r=$(raw "$tok"); [ -f "$r" ] || continue
-    py json "$(src "$tok")" "$(rules "$tok")" > "$out.p" && compact "$out.p" && jq -s 'add' "$out" "$out.p" > "$out.n" && mv "$out.n" "$out"
+    if py json "$(src "$tok")" "$(rules "$tok")" > "$ORDTMP/p.json" && compact "$ORDTMP/p.json" \
+       && jq -s 'add' "$out" "$ORDTMP/p.json" > "$ORDTMP/n.json"; then
+      mv "$ORDTMP/n.json" "$out"
+    fi
   done
-  cat "$out"; rm -f "$out" "$out.p"
+  cat "$out"
   exit 0
 fi
+
 if [ "${1:-}" = --refresh ]; then
+  with_lock || exit 1
   migrate
   while IFS=$'\037' read -r tok _ _ _ _ _ _ mode; do
     [ "${mode:-}" = live ] && refresh_live "$tok" force
   done < <(rows)
   exit 0
 fi
+
 if [ "${1:-}" = --nginx ]; then
   gen_nginx
   exit $?
@@ -350,32 +356,32 @@ show() {
   done < <(rows)
 }
 
-pick() { # -> ROW (строка списка)
+pick() {
   local k total
   total=$(wc -l < "$LIST")
   [ "$total" -gt 0 ] || { echo "Список пуст."; return 1; }
-  read -rp "Номер подписки: " k
+  read -rp "Номер подписки: " k || return 1
   [[ "$k" =~ ^[0-9]+$ ]] && [ "$k" -ge 1 ] && [ "$k" -le "$total" ] || { echo "Нет такой."; return 1; }
   ROW=$(sed -n "${k}p" "$LIST" | tr '\t' '\037')
 }
 
-ask_name() { # $1 текущее -> NEW_NAME
+ask_name() {
   local v
-  read -rp "Название в Happ${1:+ ($1)}: " v
-  NEW_NAME=$(printf '%s' "${v:-$1}" | tr -d '\t|')
+  read -rp "Название в Happ${1:+ ($1)}: " v || v=""
+  NEW_NAME=$(printf '%s' "${v:-$1}" | tr -d '\t|\r')
   [ ${#NEW_NAME} -gt 25 ] && echo "  (длиннее 25 символов — Happ обрежет)"
   return 0
 }
 
-ask_desc() { # $1 текущее -> NEW_DESC ; «-» очищает
+ask_desc() {
   local v
   echo "Описание (показывается в Happ под подпиской). Enter — оставить, «-» — убрать."
   [ -n "$1" ] && echo "  сейчас: $1"
-  read -rp "> " v
+  read -rp "> " v || v=""
   case "$v" in
     "") NEW_DESC=$1 ;;
     -)  NEW_DESC="" ;;
-    *)  NEW_DESC=$(printf '%s' "$v" | tr -d '\t') ;;
+    *)  NEW_DESC=$(printf '%s' "$v" | tr -d '\t\r') ;;
   esac
   [ ${#NEW_DESC} -gt 200 ] && echo "  (длиннее 200 символов — Happ обрежет)"
   return 0
@@ -383,12 +389,12 @@ ask_desc() { # $1 текущее -> NEW_DESC ; «-» очищает
 
 gen_hwid() { head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
 
-ask_hwid() { # $1 текущее -> NEW_HW
+ask_hwid() {
   local v keep="без HWID"; [ -n "$1" ] && keep="оставить «$1»"
   echo "HWID — нужен, только если провайдер ограничивает устройства."
   echo "  Enter — $keep, «+» — сгенерировать новый, «-» — убрать,"
   echo "  или вставь HWID своего телефона, чтобы не занимать лишнее устройство."
-  read -rp "> " v
+  read -rp "> " v || v=""
   v=$(printf '%s' "$v" | tr -d '[:space:]')
   case "$v" in
     "") NEW_HW=$1 ;;
@@ -400,13 +406,13 @@ ask_hwid() { # $1 текущее -> NEW_HW
   return 0
 }
 
-px_text() { printf '%s' "$1" | sed -E 's#//[^/@]*@#//***@#'; }   # без логина/пароля
+px_text() { printf '%s' "$1" | sed -E 's#//[^/@]*@#//***@#'; }
 
-ask_proxy() { # $1 текущий -> NEW_PX
+ask_proxy() {
   local v keep="без прокси"; [ -n "$1" ] && keep="оставить $(px_text "$1")"
   echo "Прокси для скачивания — нужен, если провайдер не пускает IP сервера (таймаут при скачивании)."
   echo "  Enter — $keep, «-» — убрать, или адрес: socks5h://логин:пароль@хост:порт, http://хост:порт"
-  read -rp "> " v
+  read -rp "> " v || v=""
   v=$(printf '%s' "$v" | tr -d '[:space:]')
   case "$v" in
     "") NEW_PX=$1 ;;
@@ -417,20 +423,20 @@ ask_proxy() { # $1 текущий -> NEW_PX
   return 0
 }
 
-ask_mode() { # $1 режим $2 until $3 токен -> NEW_MODE NEW_UNTIL
+ask_mode() {
   local v d cur; cur=$(mode_text "${1:-}" "${2:-}" "${3:-}")
   echo "Режим:"
   echo "  1) заморожена — не меняется"
   echo "  2) обновляется всегда"
   echo "  3) обновляется до конца подписки, за $FREEZE_DAYS дн. до конца — замораживается"
-  read -rp "Enter — $cur: " v
+  read -rp "Enter — $cur: " v || v=""
   NEW_MODE=${1:-frozen}; NEW_UNTIL=${2:-}
   case "$v" in
     1) NEW_MODE=frozen; NEW_UNTIL="" ;;
     2) NEW_MODE=live;   NEW_UNTIL="" ;;
     3) NEW_MODE=live
        echo "Когда кончается подписка? Enter — взять срок у провайдера, или дата ДД.ММ.ГГГГ"
-       read -rp "> " d
+       read -rp "> " d || d=""
        d=$(printf '%s' "$d" | tr -d '[:space:]')
        if [ -z "$d" ]; then NEW_UNTIL=auto
        elif [[ "$d" =~ ^([0-9]{1,2})\.([0-9]{1,2})\.([0-9]{4})$ ]] \
@@ -442,9 +448,9 @@ ask_mode() { # $1 режим $2 until $3 токен -> NEW_MODE NEW_UNTIL
 }
 
 add() {
-  local url tok
-  read -rp "Ссылка на подписку: " url
-  url=$(echo "$url" | tr -d '[:space:]')
+  local url tok tmp
+  read -rp "Ссылка на подписку: " url || return
+  url=$(printf '%s' "$url" | tr -d '[:space:]')
   [[ "$url" =~ ^https?:// ]] || { echo "Нужна ссылка, начинающаяся с http(s)://"; return; }
   ask_name "Подписка"
   ask_desc ""
@@ -457,7 +463,8 @@ add() {
   save_row "$tok" "$NEW_NAME" "$url" "$(date +%F)" "$BUILT" "$NEW_DESC" "$NEW_HW" "$NEW_MODE"
   if ! gen_nginx; then
     rm -f "$DIR/$tok".* "$RAWDIR/$tok".* "$RULESDIR/$tok.json"
-    awk -F'\t' -v t="$tok" '$1!=t' "$LIST" > "$LIST.tmp" && cat "$LIST.tmp" > "$LIST" && rm -f "$LIST.tmp"
+    tmp=$(mktemp)
+    awk -F'\t' -v t="$tok" '$1!=t' "$LIST" > "$tmp" && mv "$tmp" "$LIST"
     return
   fi
   set_meta "$tok" until "$NEW_UNTIL"
@@ -492,13 +499,12 @@ edit_meta() {
   ask_mode "${mode:-frozen}" "$(meta "$tok" until)" "$tok"
   set_meta "$tok" proxy "$NEW_PX"
   if [ "$NEW_HW" != "${hw:-}" ] || [ "$NEW_PX" != "$px" ]; then
-    read -rp "HWID или прокси изменены. Перекачать подписку сейчас? [Y/n]: " a
+    read -rp "HWID или прокси изменены. Перекачать подписку сейчас? [Y/n]: " a || a=""
     if [[ ! "$a" =~ ^[nNнН]$ ]]; then
       if fetch "$url" "$tok" "$NEW_NAME" "$NEW_HW"; then n=$BUILT; date=$(date +%F); echo "Скачано серверов: $FETCHED."
       else echo "Старая копия не тронута, HWID всё равно сохраняю."; fi
     fi
   fi
-  # снова «обновляется» — сразу скачать свежую версию (и свежий срок подписки)
   if [ "$NEW_MODE" = live ] && [ "${mode:-}" != live ]; then
     set_meta "$tok" frozen_at ""
     if fetch "$url" "$tok" "$NEW_NAME" "$NEW_HW"; then n=$BUILT; date=$(date +%F); fi
@@ -510,16 +516,19 @@ edit_meta() {
   fi
   check_freeze "$tok" 2>&1 || true
   f="$DIR/$tok.txt"
-  [ -f "$f" ] && sed -i "1s|^#profile-title: .*|#profile-title: base64:$(b64 "$NEW_NAME")|" "$f"
+  if [ -f "$f" ]; then
+    sed -i "1s|^#profile-title: .*|#profile-title: base64:$(b64 "$NEW_NAME")|" "$f"
+  fi
   if gen_nginx; then
     echo "Сохранено. В Happ обнови подписку."
   else
-    save_row "$tok" "$name" "$url" "$date" "$n" "${desc:-}" "$NEW_HW" "$NEW_MODE"   # откат названия/описания
-    [ -f "$f" ] && sed -i "1s|^#profile-title: .*|#profile-title: base64:$(b64 "$name")|" "$f"
+    save_row "$tok" "$name" "$url" "$date" "$n" "${desc:-}" "$NEW_HW" "$NEW_MODE"
+    if [ -f "$f" ]; then
+      sed -i "1s|^#profile-title: .*|#profile-title: base64:$(b64 "$name")|" "$f"
+    fi
   fi
 }
 
-# --- серверы подписки: переименовать / отключить ---
 servers() {
   local tok name url date n desc hw mode rf r list c nums k key new changed=0
   pick || return
@@ -537,14 +546,14 @@ servers() {
     echo; echo "1) Переименовать   2) Выключить/включить   3) Вернуть исходные имена   4) Включить все   0) Готово"
     read -rp "> " c || break
     case "$c" in
-      1) read -rp "Номер сервера: " k
+      1) read -rp "Номер сервера: " k || continue
          key=$(awk -F'\037' -v k="$k" '$1==k{print $2}' <<< "$list")
          [ -n "$key" ] || { echo "Нет такого."; continue; }
-         read -rp "Новое имя для «$key» (Enter — исходное): " new
+         read -rp "Новое имя для «$key» (Enter — исходное): " new || continue
          if [ -n "$new" ]; then jq --arg k "$key" --arg v "$new" '.rename[$k]=$v' "$rf" > "$rf.tmp"
          else jq --arg k "$key" 'del(.rename[$k])' "$rf" > "$rf.tmp"; fi
          mv "$rf.tmp" "$rf"; changed=1 ;;
-      2) read -rp "Номера через пробел: " nums
+      2) read -rp "Номера через пробел: " nums || continue
          for k in $nums; do
            key=$(awk -F'\037' -v k="$k" '$1==k{print $2}' <<< "$list")
            [ -n "$key" ] || { echo "  нет номера $k"; continue; }
@@ -563,9 +572,8 @@ servers() {
   apply_clients "$tok"
 }
 
-# --- подписки провайдеров у клиентов склеенной подписки ---
 clients_menu() {
-  local ids notes k sid note cur subs toks i nums t sel line names
+  local ids k sid note cur toks i nums t sel line names tmp
   [ -s "$CLIENTS" ] || { echo "Нет клиентов (clients.sh) — подписки добавляются в их склеенную JSON-подписку."; return; }
   [ -s "$LIST" ] || { echo "Сначала добавь подписку провайдера (пункт 1)."; return; }
   while true; do
@@ -584,7 +592,7 @@ clients_menu() {
       echo "$i. ${note:-$sid}  ($sid)"
       echo "      подписки: ${names:-—}"
     done < "$CLIENTS"
-    echo; read -rp "Номер клиента (Enter — назад): " k
+    echo; read -rp "Номер клиента (Enter — назад): " k || return 0
     [ -n "$k" ] || return 0
     [[ "$k" =~ ^[0-9]+$ ]] && [ "$k" -ge 1 ] && [ "$k" -le "${#ids[@]}" ] || { echo "Нет такого."; continue; }
     sid=${ids[$((k-1))]}
@@ -597,30 +605,30 @@ clients_menu() {
       [[ ",$cur," == *",$t,"* ]] && sel="[x]" || sel="[ ]"
       echo "  $i. $sel $name  ($n серверов, $(mode_text "${mode:-}" "$(meta "$t" until)" "$t"))"
     done < <(rows)
-    read -rp "Номера через пробел — добавить/убрать: " nums
+    read -rp "Номера через пробел — добавить/убрать: " nums || continue
     for k in $nums; do
       [[ "$k" =~ ^[0-9]+$ ]] && [ "$k" -ge 1 ] && [ "$k" -le "${#toks[@]}" ] || { echo "  нет номера $k"; continue; }
       t=${toks[$((k-1))]}
       if [[ ",$cur," == *",$t,"* ]]; then cur=$(tr ',' '\n' <<< "$cur" | grep -vxF "$t" | paste -sd, -)
       else cur="${cur:+$cur,}$t"; fi
     done
-    awk -F'|' -v s="$sid" '$1!=s' "$CSUBS" > "$CSUBS.tmp"
-    [ -n "$cur" ] && echo "$sid|$cur" >> "$CSUBS.tmp"
-    cat "$CSUBS.tmp" > "$CSUBS"; rm -f "$CSUBS.tmp"
+    tmp=$(mktemp "$(dirname "$CSUBS")/.csubs.XXXXXX")
+    awk -F'|' -v s="$sid" '$1!=s' "$CSUBS" > "$tmp"
+    [ -n "$cur" ] && echo "$sid|$cur" >> "$tmp"
+    mv "$tmp" "$CSUBS"
     if [ -x "$MERGE" ]; then echo "Обновляю подписки клиентов…"; "$MERGE" || true; fi
     echo "Готово. Клиенту достаточно обновить подписку в Happ."
   done
 }
 
-# --- порядок серверов подписки (так их увидят в Happ и в склеенных подписках клиентов) ---
 order_menu() {
-  local tok name url date n desc hw mode rf list i c nums t to moved=0 changed=0
+  local tok name url date n desc hw mode rf i c nums t a b to moved=0 changed=0
   local keys=() labels=() idx=() sel=() picked=() rest=()
   pick || return
   IFS=$'\037' read -r tok name url date n desc hw mode <<< "$ROW"
   rf=$(rules "$tok")
   [ -f "$(raw "$tok")" ] || { echo "Нет скачанной копии — сначала «Перекачать»."; return; }
-  load_order() { # $1 — файл копии; заполняет keys/labels, idx = по порядку
+  load_order() {
     keys=(); labels=(); idx=()
     while IFS=$'\037' read -r _ key _ new off; do
       keys+=("$key"); labels+=("$([ "$off" = 1 ] && echo '[выкл] ')${new:-$key}")
@@ -629,6 +637,7 @@ order_menu() {
   }
   load_order "$(src "$tok")"
   [ "${#keys[@]}" -gt 0 ] || { echo "(в подписке нет серверов)"; return; }
+  n=${#keys[@]}
   while true; do
     echo; echo "=== Порядок серверов «$name» (так их увидят в Happ) ==="
     for i in "${!idx[@]}"; do printf '%3d. %s\n' $((i+1)) "${labels[${idx[$i]}]}"; done
@@ -636,18 +645,26 @@ order_menu() {
     echo "1) Переместить (можно несколько: «5 6 7» или «5-7»)   2) Как у провайдера   0) Сохранить и выйти"
     read -rp "> " c || break
     case "$c" in
-      1) read -rp "Какие номера: " nums
+      1) read -rp "Какие номера: " nums || continue
          sel=()
          for t in ${nums//,/ }; do
-           if [[ "$t" =~ ^([0-9]+)-([0-9]+)$ ]]; then sel+=($(seq "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"))
-           else sel+=("$t"); fi
+           if [[ "$t" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+             a=${BASH_REMATCH[1]}; b=${BASH_REMATCH[2]}
+             if [ "$a" -ge 1 ] && [ "$b" -le "$n" ] && [ "$a" -le "$b" ]; then
+               for ((i=a; i<=b; i++)); do sel+=("$i"); done
+             else
+               echo "  некорректный диапазон '$t' (допустимо 1–$n)"
+             fi
+           else
+             sel+=("$t")
+           fi
          done
          picked=(); rest=()
          for i in "${!idx[@]}"; do
            if [[ " ${sel[*]-} " == *" $((i+1)) "* ]]; then picked+=("${idx[$i]}"); else rest+=("${idx[$i]}"); fi
          done
          [ "${#picked[@]}" -gt 0 ] || { echo "  нет таких номеров"; continue; }
-         read -rp "На какое место поставить (1 — в начало, $(( ${#rest[@]} + 1 )) — в конец): " to
+         read -rp "На какое место поставить (1 — в начало, $(( ${#rest[@]} + 1 )) — в конец): " to || continue
          [[ "$to" =~ ^[0-9]+$ ]] && [ "$to" -ge 1 ] || { echo "Не понял место."; continue; }
          [ "$to" -gt $(( ${#rest[@]} + 1 )) ] && to=$(( ${#rest[@]} + 1 ))
          idx=("${rest[@]:0:$((to-1))}" "${picked[@]}" "${rest[@]:$((to-1))}")
@@ -671,18 +688,19 @@ order_menu() {
 }
 
 delete() {
-  local tok name a u
+  local tok name a u tmp
   pick || return
   IFS=$'\037' read -r tok name _ <<< "$ROW"
   u=$(users_of "$tok" | wc -l)
   [ "$u" -gt 0 ] && echo "Подписка добавлена клиентам: $u — у них её серверы пропадут."
-  read -rp "Удалить «$name»? Ссылка перестанет работать [y/N]: " a
+  read -rp "Удалить «$name»? Ссылка перестанет работать [y/N]: " a || return
   [[ "$a" =~ ^[yYдД]$ ]] || return
   rm -f "$DIR/$tok.txt" "$DIR/$tok.json" "$RAWDIR/$tok".* "$RULESDIR/$tok.json"
-  awk -F'\t' -v t="$tok" '$1!=t' "$LIST" > "$LIST.tmp" && cat "$LIST.tmp" > "$LIST" && rm -f "$LIST.tmp"
-  # убрать у клиентов
+  tmp=$(mktemp "$(dirname "$LIST")/.frozen.XXXXXX")
+  awk -F'\t' -v t="$tok" '$1!=t' "$LIST" > "$tmp" && mv "$tmp" "$LIST"
+  tmp=$(mktemp "$(dirname "$CSUBS")/.csubs.XXXXXX")
   awk -F'|' -v OFS='|' -v t="$tok" '{n=split($2,a,","); s=""; for(i=1;i<=n;i++) if(a[i]!=t) s=s (s?",":"") a[i]; if(s!="") print $1,s}' \
-    "$CSUBS" > "$CSUBS.tmp" && cat "$CSUBS.tmp" > "$CSUBS" && rm -f "$CSUBS.tmp"
+    "$CSUBS" > "$tmp" && mv "$tmp" "$CSUBS"
   gen_nginx || true
   [ "$u" -gt 0 ] && [ -x "$MERGE" ] && { echo "Обновляю подписки клиентов…"; "$MERGE" || true; }
   echo "Удалено."
@@ -690,7 +708,6 @@ delete() {
 
 migrate
 [ "${1:-}" = --clients ] && { clients_menu; exit 0; }
-# старый frozen.conf (одно общее правило) → переписать на новый формат
 [ -s "$LIST" ] && [ -f "$NGX" ] && ! grep -q '^location = ' "$NGX" && gen_nginx
 
 while true; do
