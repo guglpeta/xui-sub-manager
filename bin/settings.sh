@@ -2,12 +2,15 @@
 # Единое управление настройками xui-sub-manager (/etc/merge-sub/settings.conf и cron).
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DIR=/etc/merge-sub
 SETTINGS=$DIR/settings.conf
 LOCAL=$DIR/local.json
 GRPFILE=$DIR/groups.json
 MERGE=/usr/local/bin/merge-json.sh
 FREEZE=/usr/local/bin/freeze-sub.sh
+[ -x "$MERGE" ]  || MERGE="$SCRIPT_DIR/merge-json.sh"
+[ -x "$FREEZE" ] || FREEZE="$SCRIPT_DIR/freeze-sub.sh"
 
 # Значения по умолчанию
 PUBLIC_HOST="example.com"
@@ -112,9 +115,8 @@ show_summary() {
   echo "  Автообновление:  $(cron_status)"
 }
 
-# ---------- 1. Подключение и пути ----------
 menu_network() {
-  local v changed=0 ngx_warn=0
+  local v changed=0 ngx_warn=0 c
   while true; do
     echo
     echo "=== Подключение, пути и 3x-ui ==="
@@ -160,7 +162,7 @@ menu_network() {
          else
            echo "  Допустимы только A-Za-z0-9/_-"
          fi ;;
-      5) read -rep "Публичный базовый URL провайдеров (Enter — авто, «-» — сбросить на авто) [$FROZEN_BASE]: " v || continue
+      5) read -rep "Публичный базовый URL провайдеров (Enter — оставить, «-» — авто) [$FROZEN_BASE]: " v || continue
          v=$(printf '%s' "$v" | tr -d '[:space:]' | sed 's#/*$##')
          if [ "$v" = "-" ]; then
            recalc_frozen_base; changed=1
@@ -188,9 +190,8 @@ menu_network() {
   fi
 }
 
-# ---------- 2. Профиль Happ по умолчанию ----------
 menu_happ() {
-  local v changed=0
+  local v changed=0 c
   while true; do
     echo
     echo "=== Профиль Happ по умолчанию ==="
@@ -237,9 +238,8 @@ menu_happ() {
   fi
 }
 
-# ---------- 3. Импорт и заморозка ----------
 menu_freeze() {
-  local v changed=0
+  local v changed=0 c
   while true; do
     echo
     echo "=== Импорт и заморозка (freeze-sub) ==="
@@ -292,9 +292,8 @@ menu_freeze() {
   [ "$changed" = 1 ] && { save_settings; echo "Сохранено."; }
 }
 
-# ---------- 4. Сжатие доменов маршрутизации ----------
 menu_compact() {
-  local v changed=0
+  local v changed=0 c
   while true; do
     echo
     echo "=== Сжатие длинных списков доменов (compact) ==="
@@ -325,9 +324,8 @@ menu_compact() {
   fi
 }
 
-# ---------- 5. Cron ----------
 menu_cron() {
-  local cur v sched cmd
+  local cur v sched cmd c
   cmd="/usr/local/bin/freeze-sub.sh --refresh >/dev/null 2>&1; /usr/local/bin/merge-json.sh >/dev/null 2>&1"
   while true; do
     cur=$(cron_line)
@@ -367,7 +365,6 @@ menu_cron() {
   done
 }
 
-# ---------- 6. Диагностика ----------
 run_diag() {
   local bin k=()
   echo
@@ -400,7 +397,7 @@ run_diag() {
 
   if [ -n "$XUI" ]; then
     [ "$CURL_INSECURE" = 1 ] && k=(-k)
-    if curl -sS "${k[@]}" --connect-timeout 3 --max-time 5 -o /dev/null "$XUI/"; then
+    if curl -sS "${k[@]+"${k[@]}"}" --connect-timeout 3 --max-time 5 -o /dev/null "$XUI/"; then
       echo "  [OK] 3x-ui отвечает ($XUI)"
     else
       echo "  [!]  3x-ui не отвечает по $XUI"
@@ -408,7 +405,6 @@ run_diag() {
   fi
 }
 
-# ---------- Главное меню ----------
 while true; do
   show_summary
   echo
