@@ -62,7 +62,7 @@ fi
 SETTINGS_FILE="/etc/merge-sub/settings.conf"
 WRITE_SETTINGS=1
 if [ -f "$SETTINGS_FILE" ]; then
-  read -rp "Файл $SETTINGS_FILE уже существует. Перезаписать базовые настройки? [y/N]: " OVERWRITE_CONF
+  read -rp "Файл $SETTINGS_FILE уже существует. Перезаписать настройки по умолчанию? [y/N]: " OVERWRITE_CONF
   [[ "${OVERWRITE_CONF,,}" =~ ^(y|д)$ ]] || WRITE_SETTINGS=0
 fi
 
@@ -76,11 +76,31 @@ if [ "$WRITE_SETTINGS" = 1 ]; then
   INTERVAL=1
   SUPPORT_URL=""
   WEB_URL=""
+  FROZEN_PROXY=""
+  FROZEN_LIVE_TTL=600
+  FROZEN_FAIL_TTL=600
+  FROZEN_TIMEOUT=15
+  FROZEN_COMPACT=1
+  FROZEN_COMPACT_MIN=50
+  FROZEN_COMPACT_DIRECT=""
+  FROZEN_COMPACT_BLOCK=""
+  FROZEN_FREEZE_DAYS=1
+  FROZEN_UA="Happ/3.8.1"
+  FROZEN_DEV_OS="Android"
+  FROZEN_DEV_VER="14"
+  FROZEN_DEV_MODEL="Pixel 8"
+
   {
-    for k in PUBLIC_HOST SUB_PORT SUB_PATH FROZEN_PATH FROZEN_BASE XUI CURL_INSECURE TITLE ANNOUNCE INTERVAL SUPPORT_URL WEB_URL; do
+    echo "# Конфигурация xui-sub-manager"
+    for k in PUBLIC_HOST SUB_PORT SUB_PATH FROZEN_PATH FROZEN_BASE XUI CURL_INSECURE \
+             TITLE ANNOUNCE INTERVAL SUPPORT_URL WEB_URL \
+             FROZEN_PROXY FROZEN_LIVE_TTL FROZEN_FAIL_TTL FROZEN_TIMEOUT \
+             FROZEN_COMPACT FROZEN_COMPACT_MIN FROZEN_COMPACT_DIRECT FROZEN_COMPACT_BLOCK \
+             FROZEN_FREEZE_DAYS FROZEN_UA FROZEN_DEV_OS FROZEN_DEV_VER FROZEN_DEV_MODEL; do
       printf '%s=%q\n' "$k" "${!k}"
     done
   } > "$SETTINGS_FILE"
+  chmod 600 "$SETTINGS_FILE"
 fi
 
 # --- Автоматическая настройка Nginx ---
