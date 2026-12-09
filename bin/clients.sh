@@ -2,6 +2,7 @@
 # Управление клиентами JSON-подписки, их приписками, названием и описанием подписки.
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DIR=/etc/merge-sub
 CLIENTS=$DIR/clients.txt          # subId|приписка|название|описание|группы
 CSUBS=$DIR/client-subs.txt
@@ -10,8 +11,11 @@ CACHE=$DIR/userinfo
 GRPFILE=$DIR/groups.json
 SETTINGS=$DIR/settings.conf
 MERGE=/usr/local/bin/merge-json.sh
+SETTINGS_SH=/usr/local/bin/settings.sh
+[ -x "$MERGE" ]       || MERGE="$SCRIPT_DIR/merge-json.sh"
+[ -x "$SETTINGS_SH" ] || SETTINGS_SH="$SCRIPT_DIR/settings.sh"
 
-PUBLIC_HOST=""
+PUBLIC_HOST="example.com"
 SUB_PORT="443"
 SUB_PATH="subscription"
 FROZEN_PATH="frozen"
@@ -19,16 +23,38 @@ FROZEN_BASE=""
 XUI=""
 CURL_INSECURE=0
 TITLE=""; ANNOUNCE=""; INTERVAL=1; SUPPORT_URL=""; WEB_URL=""
+FROZEN_PROXY=""
+FROZEN_LIVE_TTL=600
+FROZEN_FAIL_TTL=600
+FROZEN_TIMEOUT=15
+FROZEN_COMPACT=1
+FROZEN_COMPACT_MIN=50
+FROZEN_COMPACT_DIRECT=""
+FROZEN_COMPACT_BLOCK=""
+FROZEN_FREEZE_DAYS=1
+FROZEN_UA="Happ/3.8.1"
+FROZEN_DEV_OS="Android"
+FROZEN_DEV_VER="14"
+FROZEN_DEV_MODEL="Pixel 8"
+
 mkdir -p "$DIR"; touch "$CLIENTS"
 [ -f "$SETTINGS" ] && . "$SETTINGS"
 
 save_settings() {
-  local tmp; tmp=$(mktemp)
+  local tmp k
+  tmp=$(mktemp "$DIR/.settings.XXXXXX")
   {
-    for k in PUBLIC_HOST SUB_PORT SUB_PATH FROZEN_PATH FROZEN_BASE XUI CURL_INSECURE TITLE ANNOUNCE INTERVAL SUPPORT_URL WEB_URL; do
+    echo "# Конфигурация xui-sub-manager"
+    for k in PUBLIC_HOST SUB_PORT SUB_PATH FROZEN_PATH FROZEN_BASE XUI CURL_INSECURE \
+             TITLE ANNOUNCE INTERVAL SUPPORT_URL WEB_URL \
+             FROZEN_PROXY FROZEN_LIVE_TTL FROZEN_FAIL_TTL FROZEN_TIMEOUT \
+             FROZEN_COMPACT FROZEN_COMPACT_MIN FROZEN_COMPACT_DIRECT FROZEN_COMPACT_BLOCK \
+             FROZEN_FREEZE_DAYS FROZEN_UA FROZEN_DEV_OS FROZEN_DEV_VER FROZEN_DEV_MODEL; do
       printf '%s=%q\n' "$k" "${!k}"
     done
-  } > "$tmp" && mv "$tmp" "$SETTINGS"
+  } > "$tmp"
+  chmod 600 "$tmp"
+  mv "$tmp" "$SETTINGS"
 }
 [ -f "$SETTINGS" ] || save_settings
 
@@ -51,7 +77,7 @@ pick() {
 check_xui() {
   [ -n "${XUI:-}" ] || return 0
   local k=(); [ "$CURL_INSECURE" = 1 ] && k=(-k)
-  curl -fsS "${k[@]}" --max-time 10 "${XUI%/}/$1" -o /dev/null 2>/dev/null \
+  curl -fsS "${k[@]+"${k[@]}"}" --max-time 10 "${XUI%/}/$1" -o /dev/null 2>/dev/null \
     || echo "  Внимание: 3x-ui не отдаёт подписку для '$1' — проверь subId в панели."
 }
 warn_title() {
@@ -168,7 +194,7 @@ set_groups() {
   echo "Теперь: $(IFS=,; echo "${out[*]}" | sed 's/,/, /g')"
 }
 
-edit_settings() {
+edit_settings_fallback() {
   local v
   echo "Пустой ввод — оставить как есть, «-» — очистить."
   read -rep "URL JSON-подписки 3x-ui (например http://127.0.0.1:20967/jsonjsonjson) [${XUI:-нет}]: " v || return 0
@@ -231,7 +257,7 @@ while true; do
   echo
   echo "1) Добавить        2) Удалить            3) Изменить subId"
   echo "4) Приписка        5) Название/описание клиента"
-  echo "6) Общие настройки (3x-ui, название, ссылки)   7) Группы клиента"
+  echo "6) Общие настройки (settings.sh)         7) Группы клиента"
   echo "8) Обновить подписки   0) Выход"
   read -rp "> " c || exit 0
   case "$c" in
@@ -255,7 +281,13 @@ while true; do
          elif [ -n "$v" ]; then setfield "$id" 2 "$v"; echo "Сохранено"; fi
        fi ;;
     5) read -rp "Номер или subId: " x || continue; if id=$(pick "$x"); then edit_client_sub "$id"; apply; fi ;;
-    6) edit_settings; apply ;;
+    6) if [ -x "$SETTINGS_SH" ]; then
+         "$SETTINGS_SH" || true
+         [ -f "$SETTINGS" ] && . "$SETTINGS"
+       else
+         edit_settings_fallback
+         apply
+       fi ;;
     7) read -rp "Номер или subId: " x || continue; if id=$(pick "$x"); then set_groups "$id"; apply; fi ;;
     8) apply ;;
     0|q|"") exit 0 ;;
