@@ -36,8 +36,8 @@ FAIL_TTL=${FROZEN_FAIL_TTL:-$LIVE_TTL}
 FETCH_TIMEOUT=${FROZEN_TIMEOUT:-15}
 COMPACT=${FROZEN_COMPACT:-1}
 COMPACT_MIN=${FROZEN_COMPACT_MIN:-50}
-COMPACT_DIRECT=${COMPACT_DIRECT:-}
-COMPACT_BLOCK=${COMPACT_BLOCK:-}
+COMPACT_DIRECT=${FROZEN_COMPACT_DIRECT:-${COMPACT_DIRECT:-}}
+COMPACT_BLOCK=${FROZEN_COMPACT_BLOCK:-${COMPACT_BLOCK:-}}
 FREEZE_DAYS=${FROZEN_FREEZE_DAYS:-1}
 UA=${FROZEN_UA:-Happ/3.8.1}
 DEV_OS=${FROZEN_DEV_OS:-Android}
@@ -251,7 +251,7 @@ fetch() {
   build "$tok" "$name"
 }
 
-save_row() { # tok name url date count desc hwid mode
+save_row() {
   local tmp row; tmp=$(mktemp "$(dirname "$LIST")/.frozen.XXXXXX")
   row=$(printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8")
   awk -F'\t' -v t="$1" -v r="$row" '$1==t{print r; f=1; next} {print} END{if(!f) print r}' "$LIST" > "$tmp"
