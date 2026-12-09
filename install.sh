@@ -48,7 +48,8 @@ systemctl enable --now nginx
 install -m 755 "$SCRIPT_DIR"/bin/*.sh /usr/local/bin/
 install -m 755 "$SCRIPT_DIR"/bin/sublinks.py /usr/local/bin/
 
-mkdir -p /etc/merge-sub /var/www/subjson /var/www/frozen /etc/nginx/merge-sub
+mkdir -p /etc/merge-sub /var/www/subjson /var/www/frozen /etc/nginx/merge-sub /var/backups/xui-sub-manager
+chmod 700 /var/backups/xui-sub-manager
 
 ufw_allow_port() {
   local p=$1 cmt=${2:-xui-sub-manager}
@@ -98,6 +99,8 @@ if [ "$WRITE_SETTINGS" = 1 ]; then
   FROZEN_DEV_OS="Android"
   FROZEN_DEV_VER="14"
   FROZEN_DEV_MODEL="Pixel 8"
+  BACKUP_DIR="/var/backups/xui-sub-manager"
+  BACKUP_KEEP=14
 
   {
     echo "# Конфигурация xui-sub-manager"
@@ -105,7 +108,8 @@ if [ "$WRITE_SETTINGS" = 1 ]; then
              TITLE ANNOUNCE INTERVAL SUPPORT_URL WEB_URL \
              FROZEN_PROXY FROZEN_LIVE_TTL FROZEN_FAIL_TTL FROZEN_TIMEOUT \
              FROZEN_COMPACT FROZEN_COMPACT_MIN FROZEN_COMPACT_DIRECT FROZEN_COMPACT_BLOCK \
-             FROZEN_FREEZE_DAYS FROZEN_UA FROZEN_DEV_OS FROZEN_DEV_VER FROZEN_DEV_MODEL; do
+             FROZEN_FREEZE_DAYS FROZEN_UA FROZEN_DEV_OS FROZEN_DEV_VER FROZEN_DEV_MODEL \
+             BACKUP_DIR BACKUP_KEEP; do
       printf '%s=%q\n' "$k" "${!k}"
     done
   } > "$SETTINGS_FILE"
