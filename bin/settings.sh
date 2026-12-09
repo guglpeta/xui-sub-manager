@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Единое управление настройками xui-sub-manager (/etc/merge-sub/settings.conf и cron).
+# Единое управление настройками xui-sub-manager (/etc/merge-sub/settings.conf, UFW и cron).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -81,6 +81,31 @@ px_text() {
   printf '%s' "$1" | sed -E 's#//[^/@]*@#//***@#'
 }
 
+ufw_active() {
+  command -v ufw >/dev/null 2>&1 \
+    && LC_ALL=C ufw status 2>/dev/null | grep -qi '^Status: active'
+}
+
+ufw_has_port() {
+  LC_ALL=C ufw status 2>/dev/null | grep -qE "^$1(/tcp)?[[:space:]]+ALLOW"
+}
+
+ufw_open_port() {
+  local p=$1
+  if ! command -v ufw >/dev/null 2>&1; then
+    echo "UFW не установлен."
+    return 0
+  fi
+  if ! ufw_active; then
+    echo "UFW не активен (правило не требуется; для добавления заранее: ufw allow ${p}/tcp)."
+    return 0
+  fi
+  LC_ALL=C ufw allow "${p}/tcp" comment 'xui-sub-manager' >/dev/null 2>&1 \
+    || LC_ALL=C ufw allow "${p}/tcp" >/dev/null 2>&1 \
+    || { echo "Не удалось открыть порт ${p}/tcp в UFW."; return 1; }
+  echo "UFW: открыт порт ${p}/tcp"
+}
+
 cron_line() {
   crontab -l 2>/dev/null | grep -E 'merge-json\.sh|freeze-sub\.sh' | head -n1 || true
 }
@@ -116,10 +141,10 @@ show_summary() {
 }
 
 menu_network() {
-  local v changed=0 ngx_warn=0 c
+  local v changed=0 ngx_warn=0 old_port c a
   while true; do
     echo
-    echo "=== Подключение, пути и 3x-ui ==="
+    echo "=== Подключение, пути, UFW и 3x-ui ==="
     echo "1) Домен (PUBLIC_HOST):         $PUBLIC_HOST"
     echo "2) Порт (SUB_PORT):             $SUB_PORT"
     echo "3) Путь клиентов (SUB_PATH):    /$SUB_PATH/"
@@ -127,6 +152,7 @@ menu_network() {
     echo "5) Публичный URL провайдеров:   $FROZEN_BASE"
     echo "6) URL JSON-подписки 3x-ui:     ${XUI:-— (standalone)}"
     echo "7) Игнорировать SSL 3x-ui (-k): $([ "$CURL_INSECURE" = 1 ] && echo 'да (1)' || echo 'нет (0)')"
+    echo "8) Открыть порт в UFW (сейчас ${SUB_PORT}/tcp)"
     echo "0) Назад"
     read -rp "> " c || break
     case "$c" in
@@ -142,7 +168,18 @@ menu_network() {
          v=$(printf '%s' "$v" | tr -d '[:space:]')
          [ -n "$v" ] || continue
          if [[ "$v" =~ ^[0-9]+$ ]] && [ "$v" -ge 1 ] && [ "$v" -le 65535 ]; then
+           old_port=$SUB_PORT
            SUB_PORT=$v; recalc_frozen_base; changed=1; ngx_warn=1
+           if [ "$old_port" != "$SUB_PORT" ] && ufw_active; then
+             read -rp "Открыть новый порт ${SUB_PORT}/tcp в UFW? [Y/n]: " a || a=""
+             if [[ ! "${a,,}" =~ ^(n|н)$ ]]; then
+               ufw_open_port "$SUB_PORT"
+               if [ "$old_port" != "443" ] && [ "$old_port" != "80" ] && ufw_has_port "$old_port"; then
+                 read -rp "Удалить старый порт ${old_port}/tcp из UFW? [y/N]: " a || a=""
+                 [[ "${a,,}" =~ ^(y|д)$ ]] && LC_ALL=C ufw delete allow "${old_port}/tcp" >/dev/null 2>&1 || true
+               fi
+             fi
+           fi
          else
            echo "  Нужно число 1–65535."
          fi ;;
@@ -177,6 +214,13 @@ menu_network() {
            [[ "$v" =~ ^https?:// ]] && { XUI=${v%/}; changed=1; } || echo "  Нужен http(s)://..."
          fi ;;
       7) CURL_INSECURE=$(( 1 - CURL_INSECURE )); changed=1 ;;
+      8) read -rep "Какой порт открыть в UFW [$SUB_PORT]: " v || continue
+         v=$(printf '%s' "${v:-$SUB_PORT}" | tr -d '[:space:]')
+         if [[ "$v" =~ ^[0-9]+$ ]] && [ "$v" -ge 1 ] && [ "$v" -le 65535 ]; then
+           ufw_open_port "$v"
+         else
+           echo "  Нужно число 1–65535."
+         fi ;;
       0|q|"") break ;;
       *) echo "?" ;;
     esac
@@ -393,6 +437,18 @@ run_diag() {
     nginx -t >/dev/null 2>&1 && echo "  [OK] nginx -t" || { echo "  [!]  nginx -t с ошибкой:"; nginx -t || true; }
   fi
 
+  if command -v ufw >/dev/null 2>&1; then
+    if ufw_active; then
+      if ufw_has_port "$SUB_PORT"; then
+        echo "  [OK] UFW активен, порт ${SUB_PORT}/tcp открыт"
+      else
+        echo "  [!]  UFW активен, но порт ${SUB_PORT}/tcp НЕ открыт (пункт 1 → 8)"
+      fi
+    else
+      echo "  [--] UFW не активен"
+    fi
+  fi
+
   echo "  [--] cron: $(cron_status)"
 
   if [ -n "$XUI" ]; then
@@ -408,10 +464,10 @@ run_diag() {
 while true; do
   show_summary
   echo
-  echo "1) Подключение, пути и 3x-ui     2) Профиль Happ по умолчанию"
-  echo "3) Импорт и заморозка (freeze)   4) Сжатие доменов маршрутизации"
-  echo "5) Расписание cron               6) Диагностика системы"
-  echo "7) Применить и обновить подписки 0) Назад"
+  echo "1) Подключение, пути, UFW и 3x-ui   2) Профиль Happ по умолчанию"
+  echo "3) Импорт и заморозка (freeze)     4) Сжатие доменов маршрутизации"
+  echo "5) Расписание cron                 6) Диагностика системы"
+  echo "7) Применить и обновить подписки   0) Назад"
   read -rp "> " c || exit 0
   case "$c" in
     1) menu_network ;;
