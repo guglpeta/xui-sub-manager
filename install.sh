@@ -112,7 +112,6 @@ if [ "$WRITE_SETTINGS" = 1 ]; then
   chmod 600 "$SETTINGS_FILE"
 fi
 
-# --- Открытие порта в UFW (если UFW активен) ---
 if command -v ufw >/dev/null 2>&1; then
   if LC_ALL=C ufw status 2>/dev/null | grep -qi '^Status: active'; then
     ufw_allow_port "$SUB_PORT" "xui-sub-manager"
@@ -123,45 +122,69 @@ fi
 
 # --- Автоматическая настройка Nginx ---
 DOMAIN_RE=${DOMAIN//./\\.}
-EXISTING_CONF=$(grep -rlE "server_name[[:space:]]+([^;]*[[:space:]])?${DOMAIN_RE}([[:space:]]|;)" /etc/nginx/sites-enabled/ 2>/dev/null \
+EXISTING_CONF=$(grep -RlE "server_name[[:space:]]+([^;]*[[:space:]])?${DOMAIN_RE}([[:space:]]|;)" \
+  /etc/nginx/sites-enabled/ /etc/nginx/conf.d/ 2>/dev/null \
   | grep -vF "merge-sub-${DOMAIN}.conf" | head -n1 || true)
 
-if [ -n "$EXISTING_CONF" ]; then
-  REAL_CONF=$(readlink -f "$EXISTING_CONF" 2>/dev/null || printf '%s' "$EXISTING_CONF")
-  echo "Найден существующий конфиг Nginx для $DOMAIN: $REAL_CONF"
-  if ! grep -q 'merge-sub/\*\.conf' "$REAL_CONF"; then
-    BAK_FILE="/etc/merge-sub/nginx-orig-$(basename "$REAL_CONF").bak"
-    cp "$REAL_CONF" "$BAK_FILE"
-    XUI_FALLBACK=""
-    if [ -n "$XUI_PORT" ] && ! grep -q "location /${SUB_PATH}/" "$REAL_CONF"; then
-      XUI_FALLBACK="\n    location /${SUB_PATH}/ {\n        proxy_pass http://127.0.0.1:${XUI_PORT}/sub/;\n        proxy_set_header Host \$host;\n        proxy_set_header X-Forwarded-Host \$host;\n    }"
-    fi
-    awk -v dom="$DOMAIN_RE" -v fb="$XUI_FALLBACK" '
-      { print }
-      $0 ~ "server_name([[:space:]]+[^;]*[[:space:]]|[[:space:]]+)" dom "([[:space:]]|;)" && !done {
-        print "    include /etc/nginx/merge-sub/*.conf;"
-        if (fb != "") { gsub(/\\n/, "\n", fb); print fb }
-        done=1
-      }
-    ' "$BAK_FILE" > "$REAL_CONF"
-    echo "Директивы добавлены в $REAL_CONF (резервная копия: $BAK_FILE)."
-  else
-    echo "Подключение merge-sub уже присутствует в $REAL_CONF."
-  fi
-else
-  NGX_AVAIL="/etc/nginx/sites-available/merge-sub-${DOMAIN}.conf"
-  NGX_ENAB="/etc/nginx/sites-enabled/merge-sub-${DOMAIN}.conf"
-
-  XUI_BLOCK=""
-  if [ -n "$XUI_PORT" ]; then
-    XUI_BLOCK="
+XUI_BLOCK=""
+if [ -n "$XUI_PORT" ]; then
+  XUI_BLOCK="
     location /${SUB_PATH}/ {
         proxy_pass http://127.0.0.1:${XUI_PORT}/sub/;
         proxy_set_header Host \$host;
         proxy_set_header X-Forwarded-Host \$host;
     }"
-  fi
+fi
 
+NGX_AVAIL="/etc/nginx/sites-available/merge-sub-${DOMAIN}.conf"
+NGX_ENAB="/etc/nginx/sites-enabled/merge-sub-${DOMAIN}.conf"
+
+if [ -n "$EXISTING_CONF" ]; then
+  REAL_CONF=$(readlink -f "$EXISTING_CONF" 2>/dev/null || printf '%s' "$EXISTING_CONF")
+  echo "Найден существующий конфиг Nginx для $DOMAIN: $REAL_CONF"
+
+  if grep -qE "listen[[:space:]]+(\[::\]:)?${SUB_PORT}([[:space:];]|$)" "$REAL_CONF"; then
+    if ! grep -q 'merge-sub/\*\.conf' "$REAL_CONF"; then
+      BAK_FILE="/etc/merge-sub/nginx-orig-$(basename "$REAL_CONF").bak"
+      cp "$REAL_CONF" "$BAK_FILE"
+      XUI_FALLBACK=""
+      if [ -n "$XUI_PORT" ] && ! grep -q "location /${SUB_PATH}/" "$REAL_CONF"; then
+        XUI_FALLBACK="\n    location /${SUB_PATH}/ {\n        proxy_pass http://127.0.0.1:${XUI_PORT}/sub/;\n        proxy_set_header Host \$host;\n        proxy_set_header X-Forwarded-Host \$host;\n    }"
+      fi
+      awk -v dom="$DOMAIN_RE" -v fb="$XUI_FALLBACK" '
+        { print }
+        $0 ~ "server_name([[:space:]]+[^;]*[[:space:]]|[[:space:]]+)" dom "([[:space:]]|;)" && !done {
+          print "    include /etc/nginx/merge-sub/*.conf;"
+          if (fb != "") { gsub(/\\n/, "\n", fb); print fb }
+          done=1
+        }
+      ' "$BAK_FILE" > "$REAL_CONF"
+      echo "Директивы добавлены в $REAL_CONF (резервная копия: $BAK_FILE)."
+    else
+      echo "Подключение merge-sub уже присутствует в $REAL_CONF."
+    fi
+  else
+    SSL_LINES=$(grep -E '^[[:space:]]*(ssl_certificate|ssl_certificate_key|include[[:space:]]+/etc/letsencrypt|ssl_dhparam)' "$REAL_CONF" || true)
+    if [ -n "$SSL_LINES" ]; then
+      cat > "$NGX_AVAIL" <<EOF
+server {
+    listen ${SUB_PORT} ssl;
+    listen [::]:${SUB_PORT} ssl;
+    server_name $DOMAIN;
+
+$SSL_LINES
+
+    include /etc/nginx/merge-sub/*.conf;
+$XUI_BLOCK
+}
+EOF
+      ln -sf "$NGX_AVAIL" "$NGX_ENAB"
+      echo "Создан отдельный конфиг $NGX_AVAIL на порту ${SUB_PORT} с существующими SSL-сертификатами."
+    else
+      echo "⚠ В $REAL_CONF не найдены SSL-сертификаты и не открыт порт $SUB_PORT — настройте SSL/listen для $SUB_PORT вручную."
+    fi
+  fi
+else
   cat > "$NGX_AVAIL" <<EOF
 server {
     listen 80;
