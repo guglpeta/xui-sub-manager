@@ -3,23 +3,34 @@ set -euo pipefail
 
 [ "$EUID" -eq 0 ] || { echo "Запустите скрипт от root (sudo bash install.sh)"; exit 1; }
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+[ -d "$SCRIPT_DIR/bin" ] || { echo "Не найден каталог $SCRIPT_DIR/bin"; exit 1; }
+
 read -rp "Ваш домен (например, sub.example.com): " DOMAIN
 DOMAIN=$(printf '%s' "$DOMAIN" | tr -d '[:space:]')
-[ -n "$DOMAIN" ] || { echo "Домен не может быть пустым."; exit 1; }
+[[ "$DOMAIN" =~ ^[A-Za-z0-9.-]+$ ]] || { echo "Некорректный домен."; exit 1; }
 
 read -rp "Локальный порт JSON-подписки 3x-ui (Enter — если 3x-ui не используется): " XUI_PORT
 XUI_PORT=$(printf '%s' "$XUI_PORT" | tr -d '[:space:]')
+if [ -n "$XUI_PORT" ]; then
+  [[ "$XUI_PORT" =~ ^[0-9]+$ ]] && [ "$XUI_PORT" -ge 1 ] && [ "$XUI_PORT" -le 65535 ] \
+    || { echo "Некорректный порт 3x-ui."; exit 1; }
+fi
 
 read -rp "Порт для раздачи подписок [443]: " SUB_PORT
-SUB_PORT=${SUB_PORT:-443}
+SUB_PORT=$(printf '%s' "${SUB_PORT:-443}" | tr -d '[:space:]')
+[[ "$SUB_PORT" =~ ^[0-9]+$ ]] && [ "$SUB_PORT" -ge 1 ] && [ "$SUB_PORT" -le 65535 ] \
+  || { echo "Некорректный порт подписок."; exit 1; }
 
 read -rp "Путь для клиентских подписок [subscription]: " SUB_PATH
-SUB_PATH=$(printf '%s' "${SUB_PATH:-subscription}" | sed 's#^/*##; s#/*$##')
+SUB_PATH=$(printf '%s' "${SUB_PATH:-subscription}" | tr -d '[:space:]' | sed 's#^/*##; s#/*$##')
 [ -n "$SUB_PATH" ] || SUB_PATH="subscription"
+[[ "$SUB_PATH" =~ ^[A-Za-z0-9/_-]+$ ]] || { echo "Некорректный путь подписок."; exit 1; }
 
 read -rp "Путь для подписок провайдеров [frozen]: " FROZEN_PATH
-FROZEN_PATH=$(printf '%s' "${FROZEN_PATH:-frozen}" | sed 's#^/*##; s#/*$##')
+FROZEN_PATH=$(printf '%s' "${FROZEN_PATH:-frozen}" | tr -d '[:space:]' | sed 's#^/*##; s#/*$##')
 [ -n "$FROZEN_PATH" ] || FROZEN_PATH="frozen"
+[[ "$FROZEN_PATH" =~ ^[A-Za-z0-9/_-]+$ ]] || { echo "Некорректный путь провайдеров."; exit 1; }
 
 export DEBIAN_FRONTEND=noninteractive
 NEED_PKGS=()
@@ -34,8 +45,8 @@ fi
 systemctl enable --now cron
 systemctl enable --now nginx
 
-install -m 755 bin/*.sh /usr/local/bin/
-install -m 755 bin/sublinks.py /usr/local/bin/
+install -m 755 "$SCRIPT_DIR"/bin/*.sh /usr/local/bin/
+install -m 755 "$SCRIPT_DIR"/bin/sublinks.py /usr/local/bin/
 
 mkdir -p /etc/merge-sub /var/www/subjson /var/www/frozen /etc/nginx/merge-sub
 
@@ -48,35 +59,46 @@ else
   FROZEN_BASE_URL="https://$DOMAIN:$SUB_PORT/$FROZEN_PATH"
 fi
 
-cat > /etc/merge-sub/settings.conf <<EOF
-PUBLIC_HOST="$DOMAIN"
-SUB_PORT="$SUB_PORT"
-SUB_PATH="$SUB_PATH"
-FROZEN_PATH="$FROZEN_PATH"
-FROZEN_BASE="$FROZEN_BASE_URL"
-XUI="$XUI_URL"
-CURL_INSECURE=0
-TITLE=""
-ANNOUNCE=""
-INTERVAL=1
-SUPPORT_URL=""
-WEB_URL=""
-EOF
+SETTINGS_FILE="/etc/merge-sub/settings.conf"
+WRITE_SETTINGS=1
+if [ -f "$SETTINGS_FILE" ]; then
+  read -rp "Файл $SETTINGS_FILE уже существует. Перезаписать базовые настройки? [y/N]: " OVERWRITE_CONF
+  [[ "${OVERWRITE_CONF,,}" =~ ^(y|д)$ ]] || WRITE_SETTINGS=0
+fi
+
+if [ "$WRITE_SETTINGS" = 1 ]; then
+  PUBLIC_HOST="$DOMAIN"
+  FROZEN_BASE="$FROZEN_BASE_URL"
+  XUI="$XUI_URL"
+  CURL_INSECURE=0
+  TITLE=""
+  ANNOUNCE=""
+  INTERVAL=1
+  SUPPORT_URL=""
+  WEB_URL=""
+  {
+    for k in PUBLIC_HOST SUB_PORT SUB_PATH FROZEN_PATH FROZEN_BASE XUI CURL_INSECURE TITLE ANNOUNCE INTERVAL SUPPORT_URL WEB_URL; do
+      printf '%s=%q\n' "$k" "${!k}"
+    done
+  } > "$SETTINGS_FILE"
+fi
 
 # --- Автоматическая настройка Nginx ---
-EXISTING_CONF=$(grep -rlE "server_name[[:space:]]+([^;]*[[:space:]])?${DOMAIN}([[:space:]]|;)" /etc/nginx/sites-enabled/ 2>/dev/null | grep -v "merge-sub-${DOMAIN}\.conf" | head -n1 || true)
+DOMAIN_RE=${DOMAIN//./\\.}
+EXISTING_CONF=$(grep -rlE "server_name[[:space:]]+([^;]*[[:space:]])?${DOMAIN_RE}([[:space:]]|;)" /etc/nginx/sites-enabled/ 2>/dev/null \
+  | grep -vF "merge-sub-${DOMAIN}.conf" | head -n1 || true)
 
 if [ -n "$EXISTING_CONF" ]; then
   echo "Найден существующий конфиг Nginx для $DOMAIN: $EXISTING_CONF"
   if ! grep -q 'merge-sub/\*\.conf' "$EXISTING_CONF"; then
     cp "$EXISTING_CONF" "${EXISTING_CONF}.bak-merge-sub"
     XUI_FALLBACK=""
-    if [ -n "$XUI_PORT" ] && ! grep -q 'location /subscription/' "$EXISTING_CONF"; then
-      XUI_FALLBACK="\n    location /subscription/ {\n        proxy_pass http://127.0.0.1:${XUI_PORT}/sub/;\n        proxy_set_header Host \$host;\n        proxy_set_header X-Forwarded-Host \$host;\n    }"
+    if [ -n "$XUI_PORT" ] && ! grep -q "location /${SUB_PATH}/" "$EXISTING_CONF"; then
+      XUI_FALLBACK="\n    location /${SUB_PATH}/ {\n        proxy_pass http://127.0.0.1:${XUI_PORT}/sub/;\n        proxy_set_header Host \$host;\n        proxy_set_header X-Forwarded-Host \$host;\n    }"
     fi
-    awk -v dom="$DOMAIN" -v fb="$XUI_FALLBACK" '
+    awk -v dom="$DOMAIN_RE" -v fb="$XUI_FALLBACK" '
       { print }
-      $0 ~ "server_name.*" dom && !done {
+      $0 ~ "server_name([[:space:]]+[^;]*[[:space:]]|[[:space:]]+)" dom "([[:space:]]|;)" && !done {
         print "    include /etc/nginx/merge-sub/*.conf;"
         if (fb != "") { gsub(/\\n/, "\n", fb); print fb }
         done=1
@@ -93,7 +115,7 @@ else
   XUI_BLOCK=""
   if [ -n "$XUI_PORT" ]; then
     XUI_BLOCK="
-    location /subscription/ {
+    location /${SUB_PATH}/ {
         proxy_pass http://127.0.0.1:${XUI_PORT}/sub/;
         proxy_set_header Host \$host;
         proxy_set_header X-Forwarded-Host \$host;
@@ -118,8 +140,8 @@ EOF
     certbot --nginx -d "$DOMAIN" --non-interactive --agree-tos --register-unsafely-without-email --redirect || {
       echo "⚠ Certbot не смог автоматически выпустить сертификат (проверь DNS A-запись домена и доступность 80 порта)."
     }
-    if [ "$SUB_PORT" != "443" ] && grep -q "listen 443 ssl" "$NGX_AVAIL"; then
-      sed -i "s/listen 443 ssl/listen ${SUB_PORT} ssl/" "$NGX_AVAIL"
+    if [ "$SUB_PORT" != "443" ] && grep -qE "listen[[:space:]]+(\[::\]:)?443[[:space:]]+ssl" "$NGX_AVAIL"; then
+      sed -i -E "s/(listen[[:space:]]+(\[::\]:)?)443([[:space:]]+ssl)/\1${SUB_PORT}\3/g" "$NGX_AVAIL"
     fi
   fi
 fi
@@ -131,10 +153,9 @@ else
   echo "⚠ Ошибка проверки конфигурации Nginx (nginx -t). Проверьте конфиг вручную."
 fi
 
-# --- Настройка Cron ---
+# --- Настройка Cron (строго последовательно, без гонок) ---
 (crontab -l 2>/dev/null | grep -vE 'merge-json\.sh|freeze-sub\.sh' || true; \
- echo "*/10 * * * * /usr/local/bin/freeze-sub.sh --refresh >/dev/null 2>&1"; \
- echo "*/10 * * * * /usr/local/bin/merge-json.sh >/dev/null 2>&1") | crontab -
+ echo "*/10 * * * * /usr/local/bin/freeze-sub.sh --refresh >/dev/null 2>&1; /usr/local/bin/merge-json.sh >/dev/null 2>&1") | crontab -
 
 echo
 echo "Установка завершена! Запустите 'sub.sh' для управления подписками."
