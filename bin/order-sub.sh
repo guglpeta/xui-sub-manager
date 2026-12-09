@@ -2,21 +2,19 @@
 # Порядок серверов в склеенной подписке клиента (свои прокси, 3x-ui, подписки провайдеров).
 #   order-sub.sh                      — меню
 #   order-sub.sh --apply SUBID FILE   — переставить серверы в FILE по сохранённому порядку (вызывает merge-json.sh)
-# Порядок хранится по названиям серверов; новые серверы встают в конец.
 set -uo pipefail
 
 ETC=${ORDER_ETC:-/etc/merge-sub}
-ODIR=$ETC/order                    # SUBID.json — порядок, SUBID.raw.json — последняя сборка до сортировки
+ODIR=$ETC/order
 CLIENTS=$ETC/clients.txt
 MERGE=${ORDER_MERGE:-/usr/local/bin/merge-json.sh}
 mkdir -p "$ODIR"
 
-# ключи серверов: название, для повторов — «название (2)»…
 JQ_KEYED='def keyed: reduce .[] as $c ({seen:{}, out:[]};
   (($c.remarks // "") | tostring) as $r | ((.seen[$r] // 0) + 1) as $n
   | .seen[$r] = $n | .out += [{k: (if $n == 1 then $r else "\($r) (\($n))" end), c: $c}]) | .out;'
 
-sorted() { # FILE ORDER -> отсортированный массив
+sorted() {
   jq --slurpfile O "$2" "$JQ_KEYED"'
     keyed as $it | ($O[0] // []) as $ord
     | [ $ord[] as $k | $it[] | select(.k == $k) ]
@@ -25,7 +23,7 @@ sorted() { # FILE ORDER -> отсортированный массив
 }
 
 if [ "${1:-}" = --apply ]; then
-  sid=$2 f=$3
+  sid=${2:?укажи subId}; f=${3:?укажи файл}
   jq -e 'type=="array"' "$f" >/dev/null 2>&1 || exit 0
   cp "$f" "$ODIR/$sid.raw.json"
   [ -s "$ODIR/$sid.json" ] || exit 0
@@ -33,7 +31,6 @@ if [ "${1:-}" = --apply ]; then
   rm -f "$f.ord"; exit 0
 fi
 
-# ===================== меню =====================
 [ -s "$CLIENTS" ] || { echo "Нет клиентов (clients.sh)."; exit 0; }
 
 pick_client() {
@@ -45,17 +42,18 @@ pick_client() {
     i=$((i+1)); ids+=("$sid")
     echo "$i. ${note:-$sid}  ($sid)$([ -s "$ODIR/$sid.json" ] && echo "  — свой порядок")"
   done < "$CLIENTS"
-  read -rp "Номер клиента (Enter — выход): " k
+  [ "${#ids[@]}" -gt 0 ] || { echo "(клиентов нет)"; return 1; }
+  read -rp "Номер клиента (Enter — выход): " k || return 1
   [ -n "$k" ] || return 1
   [[ "$k" =~ ^[0-9]+$ ]] && [ "$k" -ge 1 ] && [ "$k" -le "${#ids[@]}" ] || { echo "Нет такого."; SID=""; return 0; }
   SID=${ids[$((k-1))]}
 }
 
 edit_order() {
-  local sid=$1 raw="$ODIR/$1.raw.json" ofile="$ODIR/$1.json" keys=() c nums to i n sel rest changed=0
+  local sid=$1 raw="$ODIR/$1.raw.json" ofile="$ODIR/$1.json" keys=() c nums to i n sel changed=0
   if [ ! -s "$raw" ]; then
     [ -x "$MERGE" ] && { echo "Собираю подписку…"; "$MERGE" >/dev/null 2>&1 || true; }
-    [ -s "$raw" ] || { echo "Нет сборки подписки этого клиента. Проверь, что patch-merge.sh применён, и обнови подписки."; return; }
+    [ -s "$raw" ] || { echo "Нет сборки подписки этого клиента. Запусти merge-json.sh."; return; }
   fi
   [ -s "$ofile" ] || echo '[]' > "$ofile"
   mapfile -t keys < <(sorted "$raw" "$ofile" | jq -r "$JQ_KEYED"' keyed[] | .k')
@@ -68,19 +66,27 @@ edit_order() {
     echo "1) Переместить (можно несколько: «5 6 7» или «5-7»)   2) Сбросить порядок   0) Сохранить и выйти"
     read -rp "> " c || break
     case "$c" in
-      1) read -rp "Какие номера: " nums
-         local list=() t
+      1) read -rp "Какие номера: " nums || continue
+         local list=() t a b
          for t in ${nums//,/ }; do
-           if [[ "$t" =~ ^([0-9]+)-([0-9]+)$ ]]; then list+=($(seq "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"))
-           else list+=("$t"); fi
+           if [[ "$t" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+             a=${BASH_REMATCH[1]}; b=${BASH_REMATCH[2]}
+             if [ "$a" -ge 1 ] && [ "$b" -le "$n" ] && [ "$a" -le "$b" ]; then
+               for ((i=a; i<=b; i++)); do list+=("$i"); done
+             else
+               echo "  некорректный диапазон '$t' (допустимо 1–$n)"
+             fi
+           else
+             list+=("$t")
+           fi
          done
          sel=()
-         for i in "${list[@]}"; do
+         for i in "${list[@]+"${list[@]}"}"; do
            [[ "$i" =~ ^[0-9]+$ ]] && [ "$i" -ge 1 ] && [ "$i" -le "$n" ] || { echo "  нет номера $i"; continue; }
            [[ " ${sel[*]-} " == *" $i "* ]] || sel+=("$i")
          done
          [ "${#sel[@]}" -gt 0 ] || continue
-         read -rp "На какое место поставить (1 — в начало, $((n-${#sel[@]}+1)) — в конец): " to
+         read -rp "На какое место поставить (1 — в начало, $((n-${#sel[@]}+1)) — в конец): " to || continue
          [[ "$to" =~ ^[0-9]+$ ]] && [ "$to" -ge 1 ] || { echo "Не понял место."; continue; }
          local moved=() others=()
          for i in "${!keys[@]}"; do
