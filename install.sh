@@ -50,6 +50,15 @@ install -m 755 "$SCRIPT_DIR"/bin/sublinks.py /usr/local/bin/
 
 mkdir -p /etc/merge-sub /var/www/subjson /var/www/frozen /etc/nginx/merge-sub
 
+ufw_allow_port() {
+  local p=$1 cmt=${2:-xui-sub-manager}
+  command -v ufw >/dev/null 2>&1 || return 0
+  LC_ALL=C ufw status 2>/dev/null | grep -qi '^Status: active' || return 0
+  LC_ALL=C ufw allow "${p}/tcp" comment "$cmt" >/dev/null 2>&1 \
+    || LC_ALL=C ufw allow "${p}/tcp" >/dev/null 2>&1 || true
+  echo "UFW: открыт порт ${p}/tcp ($cmt)"
+}
+
 XUI_URL=""
 [ -n "$XUI_PORT" ] && XUI_URL="http://127.0.0.1:$XUI_PORT/jsonjsonjson"
 
@@ -103,17 +112,28 @@ if [ "$WRITE_SETTINGS" = 1 ]; then
   chmod 600 "$SETTINGS_FILE"
 fi
 
+# --- Открытие порта в UFW (если UFW активен) ---
+if command -v ufw >/dev/null 2>&1; then
+  if LC_ALL=C ufw status 2>/dev/null | grep -qi '^Status: active'; then
+    ufw_allow_port "$SUB_PORT" "xui-sub-manager"
+  else
+    echo "UFW установлен, но не активен — правила не добавлялись."
+  fi
+fi
+
 # --- Автоматическая настройка Nginx ---
 DOMAIN_RE=${DOMAIN//./\\.}
 EXISTING_CONF=$(grep -rlE "server_name[[:space:]]+([^;]*[[:space:]])?${DOMAIN_RE}([[:space:]]|;)" /etc/nginx/sites-enabled/ 2>/dev/null \
   | grep -vF "merge-sub-${DOMAIN}.conf" | head -n1 || true)
 
 if [ -n "$EXISTING_CONF" ]; then
-  echo "Найден существующий конфиг Nginx для $DOMAIN: $EXISTING_CONF"
-  if ! grep -q 'merge-sub/\*\.conf' "$EXISTING_CONF"; then
-    cp "$EXISTING_CONF" "${EXISTING_CONF}.bak-merge-sub"
+  REAL_CONF=$(readlink -f "$EXISTING_CONF" 2>/dev/null || printf '%s' "$EXISTING_CONF")
+  echo "Найден существующий конфиг Nginx для $DOMAIN: $REAL_CONF"
+  if ! grep -q 'merge-sub/\*\.conf' "$REAL_CONF"; then
+    BAK_FILE="/etc/merge-sub/nginx-orig-$(basename "$REAL_CONF").bak"
+    cp "$REAL_CONF" "$BAK_FILE"
     XUI_FALLBACK=""
-    if [ -n "$XUI_PORT" ] && ! grep -q "location /${SUB_PATH}/" "$EXISTING_CONF"; then
+    if [ -n "$XUI_PORT" ] && ! grep -q "location /${SUB_PATH}/" "$REAL_CONF"; then
       XUI_FALLBACK="\n    location /${SUB_PATH}/ {\n        proxy_pass http://127.0.0.1:${XUI_PORT}/sub/;\n        proxy_set_header Host \$host;\n        proxy_set_header X-Forwarded-Host \$host;\n    }"
     fi
     awk -v dom="$DOMAIN_RE" -v fb="$XUI_FALLBACK" '
@@ -123,10 +143,10 @@ if [ -n "$EXISTING_CONF" ]; then
         if (fb != "") { gsub(/\\n/, "\n", fb); print fb }
         done=1
       }
-    ' "${EXISTING_CONF}.bak-merge-sub" > "$EXISTING_CONF"
-    echo "Директивы добавлены в $EXISTING_CONF (резервная копия: ${EXISTING_CONF}.bak-merge-sub)."
+    ' "$BAK_FILE" > "$REAL_CONF"
+    echo "Директивы добавлены в $REAL_CONF (резервная копия: $BAK_FILE)."
   else
-    echo "Подключение merge-sub уже присутствует в $EXISTING_CONF."
+    echo "Подключение merge-sub уже присутствует в $REAL_CONF."
   fi
 else
   NGX_AVAIL="/etc/nginx/sites-available/merge-sub-${DOMAIN}.conf"
@@ -157,6 +177,7 @@ EOF
   echo
   read -rp "Выпустить бесплатный SSL-сертификат Let's Encrypt через Certbot для $DOMAIN? [Y/n]: " DO_SSL
   if [[ ! "${DO_SSL,,}" =~ ^(n|н)$ ]]; then
+    ufw_allow_port 80 "xui-sub-manager-http"
     certbot --nginx -d "$DOMAIN" --non-interactive --agree-tos --register-unsafely-without-email --redirect || {
       echo "⚠ Certbot не смог автоматически выпустить сертификат (проверь DNS A-запись домена и доступность 80 порта)."
     }
