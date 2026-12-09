@@ -6,7 +6,9 @@ set -euo pipefail
 SETTINGS=/etc/merge-sub/settings.conf
 SUB_PORT=""
 PUBLIC_HOST=""
+BACKUP_DIR=/var/backups/xui-sub-manager
 [ -f "$SETTINGS" ] && . "$SETTINGS"
+BACKUP_DIR=${BACKUP_DIR:-/var/backups/xui-sub-manager}
 
 echo "Будут удалены скрипты xui-sub-manager из /usr/local/bin, задачи cron и конфиги Nginx."
 read -rp "Продолжить удаление? [y/N]: " ANS
@@ -14,13 +16,14 @@ read -rp "Продолжить удаление? [y/N]: " ANS
 
 # 1. Удаление задач cron
 if command -v crontab >/dev/null 2>&1; then
-  (crontab -l 2>/dev/null | grep -vE 'merge-json\.sh|freeze-sub\.sh' || true) | crontab -
+  (crontab -l 2>/dev/null | grep -vE 'merge-json\.sh|freeze-sub\.sh|backup\.sh' || true) | crontab -
   echo "Задачи cron удалены."
 fi
 
 # 2. Удаление скриптов и lock-файлов
 rm -f \
   /usr/local/bin/add-proxy.sh \
+  /usr/local/bin/backup.sh \
   /usr/local/bin/clients.sh \
   /usr/local/bin/freeze-sub.sh \
   /usr/local/bin/groups.sh \
@@ -39,7 +42,6 @@ echo "Скрипты из /usr/local/bin удалены."
 rm -rf /etc/nginx/merge-sub
 rm -f /etc/nginx/sites-enabled/merge-sub-*.conf /etc/nginx/sites-available/merge-sub-*.conf
 
-# Убираем include /etc/nginx/merge-sub/*.conf; из сторонних конфигов, если встраивали туда
 declare -A SEEN_NGX=()
 for f in /etc/nginx/sites-enabled/* /etc/nginx/sites-available/* /etc/nginx/conf.d/*.conf; do
   [ -f "$f" ] || continue
@@ -82,6 +84,17 @@ if [[ "${WIPE,,}" =~ ^(y|д)$ ]]; then
   echo "Данные и файлы подписок удалены."
 else
   echo "Данные сохранены в /etc/merge-sub, /var/www/subjson и /var/www/frozen."
+fi
+
+# 6. Бэкапы спрашиваются отдельно, чтобы не потерять их случайно
+if [ -d "$BACKUP_DIR" ]; then
+  read -rp "Удалить также каталог с бэкапами ($BACKUP_DIR)? [y/N]: " WIPE_BAK
+  if [[ "${WIPE_BAK,,}" =~ ^(y|д)$ ]]; then
+    rm -rf "$BACKUP_DIR"
+    echo "Бэкапы удалены."
+  else
+    echo "Бэкапы сохранены в $BACKUP_DIR."
+  fi
 fi
 
 if [ -n "${PUBLIC_HOST:-}" ] && command -v certbot >/dev/null 2>&1; then
